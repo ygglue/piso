@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Piso WiFi Admin</title>
+  <link rel="stylesheet" href="/admin/admin.css">
+</head>
+<body>
+  <div id="login-view" class="login-wrap">
+    <form id="login-form" class="card login-card">
+      <h1>Piso WiFi Admin</h1>
+      <p class="muted">Default: admin / admin123</p>
+      <input id="login-user" type="text" placeholder="Username" value="admin" required>
+      <input id="login-pass" type="password" placeholder="Password" required>
+      <button type="submit" class="btn btn-primary">Sign In</button>
+      <div id="login-err" class="err hidden"></div>
+    </form>
+  </div>
+
+  <div id="app-view" class="app hidden">
+    <aside class="sidebar">
+      <div class="brand">Piso Admin</div>
+      <nav id="nav">
+        <button data-tab="overview" class="active">Overview</button>
+        <button data-tab="users">Users &amp; Devices</button>
+        <button data-tab="rates">Rates</button>
+        <button data-tab="vouchers">Vouchers</button>
+        <button data-tab="subvendos">Sub-Vendos</button>
+        <button data-tab="sales">Sales Log</button>
+        <button data-tab="qos">QoS &amp; Optimization</button>
+        <button data-tab="settings">Settings &amp; Network</button>
+      </nav>
+      <button id="btn-logout" class="btn btn-sm">Sign Out</button>
+    </aside>
+
+    <main class="content">
+      <section id="tab-overview" class="tab">
+        <h2>Overview</h2>
+        <div id="stats-grid" class="stats-grid"></div>
+        <div class="card">
+          <h3>Active Network Topology</h3>
+          <pre id="net-info" class="code-box"></pre>
+        </div>
+      </section>
+
+      <section id="tab-users" class="tab hidden">
+        <div class="row-between">
+          <h2>Users &amp; Devices</h2>
+          <input id="user-search" type="search" placeholder="Search name, model, MAC, IP..." style="max-width:280px">
+        </div>
+        <div class="table-wrap card">
+          <table>
+            <thead>
+              <tr>
+                <th>User / Device</th>
+                <th>Status</th>
+                <th>Remaining</th>
+                <th>MAC (History)</th>
+                <th>Spent</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="users-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="tab-rates" class="tab hidden">
+        <h2>Rates</h2>
+        <form id="rate-form" class="card form-row">
+          <input id="rate-php" type="number" placeholder="₱ Amount" required min="1">
+          <input id="rate-mins" type="number" placeholder="Minutes" required min="1">
+          <input id="rate-label" type="text" placeholder="Label (e.g. 1 Hour)">
+          <input id="rate-down" type="number" placeholder="Down Kbps (e.g. 15000)" value="15000">
+          <button type="submit" class="btn btn-primary">Save Rate</button>
+        </form>
+        <div class="table-wrap card">
+          <table>
+            <thead><tr><th>Amount</th><th>Duration</th><th>Label</th><th>Speed (Up/Down)</th><th></th></tr></thead>
+            <tbody id="rates-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="tab-vouchers" class="tab hidden">
+        <h2>Vouchers</h2>
+        <form id="voucher-gen-form" class="card form-row">
+          <input id="v-count" type="number" placeholder="Qty" value="5" min="1" max="50">
+          <input id="v-mins" type="number" placeholder="Minutes" value="60" min="1">
+          <input id="v-prefix" type="text" placeholder="Prefix" value="PISO-">
+          <button type="submit" class="btn btn-primary">Generate</button>
+        </form>
+        <div class="table-wrap card">
+          <table>
+            <thead><tr><th>Code</th><th>Duration</th><th>Status</th><th></th></tr></thead>
+            <tbody id="vouchers-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="tab-subvendos" class="tab hidden">
+        <h2>ESP8266 Sub-Vendos</h2>
+        <form id="vendo-form" class="card form-row">
+          <input id="sv-name" type="text" placeholder="Name (e.g. Gate Box)" required>
+          <input id="sv-code" type="text" placeholder="Code (e.g. vendo-2)" required>
+          <input id="sv-loc" type="text" placeholder="Location">
+          <button type="submit" class="btn btn-primary">Add Sub-Vendo</button>
+        </form>
+        <div class="table-wrap card">
+          <table>
+            <thead><tr><th>Status</th><th>Name / Code</th><th>Location</th><th>IP / RSSI</th><th>Secret</th><th></th></tr></thead>
+            <tbody id="vendos-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="tab-sales" class="tab hidden">
+        <h2>Sales &amp; Time Log</h2>
+        <div class="table-wrap card">
+          <table>
+            <thead><tr><th>Time</th><th>User</th><th>Type</th><th>Sub-Vendo</th><th>Amount</th><th>Delta</th><th>Note</th></tr></thead>
+            <tbody id="sales-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="tab-qos" class="tab hidden">
+        <h2>QoS &amp; Network Optimization</h2>
+        <form id="qos-form" class="card form-stack">
+          <label class="toggle-row">
+            <input id="qos-enabled" type="checkbox">
+            <span>Enable Smart QoS &amp; Anti-Lag (CAKE SQM + DSCP + BBR)</span>
+          </label>
+
+          <div class="form-row">
+            <label>ISP Download (Mbps) <input id="qos-down" type="number" min="1" required></label>
+            <label>ISP Upload (Mbps) <input id="qos-up" type="number" min="1" required></label>
+          </div>
+          <p class="muted">Set to ~90–95% of your PLDT speedtest result so the Mini PC controls queues instead of the modem.</p>
+
+          <label>Bulk Download Demotion Threshold (MB)
+            <input id="qos-bulk" type="number" min="1" required>
+          </label>
+          <p class="muted">HTTP/HTTPS/QUIC transfers larger than this automatically drop to lowest Bulk priority (CS1).</p>
+
+          <label class="toggle-row">
+            <input id="qos-web-boost" type="checkbox">
+            <span>Interactive Web Boost (first 512 KB of web/API traffic gets AF41 priority)</span>
+          </label>
+
+          <label class="toggle-row">
+            <input id="qos-mss" type="checkbox">
+            <span>TCP MSS Clamping (prevents MTU stall on Fiber / VLAN links)</span>
+          </label>
+
+          <div>
+            <div class="muted" style="margin-bottom:8px">Gaming Priority Presets (EF / Highest Priority)</div>
+            <div id="qos-presets" class="check-grid"></div>
+          </div>
+
+          <label>Custom UDP Game Ports (comma-separated, e.g. 27015-27030, 3074)
+            <input id="qos-udp" type="text" placeholder="Optional">
+          </label>
+          <label>Custom TCP Game Ports (comma-separated)
+            <input id="qos-tcp" type="text" placeholder="Optional">
+          </label>
+
+          <div class="row-between">
+            <button type="submit" class="btn btn-primary">Save &amp; Apply Live</button>
+            <span id="qos-msg" class="muted"></span>
+          </div>
+        </form>
+      </section>
+
+      <section id="tab-settings" class="tab hidden">
+        <h2>Settings &amp; Network</h2>
+        <form id="settings-form" class="card form-stack">
+          <label>Portal Title <input id="set-title" type="text"></label>
+          <label>Announcement Banner <input id="set-announce" type="text" placeholder="Optional banner message"></label>
+          <label>Allow Customers to Pause Time
+            <select id="set-pause"><option value="true">Yes</option><option value="false">No</option></select>
+          </label>
+          <div class="form-row">
+            <label>Default Upload (Kbps) <input id="set-up" type="number"></label>
+            <label>Default Download (Kbps) <input id="set-down" type="number"></label>
+          </div>
+          <label>New Admin Password <input id="set-pw" type="password" placeholder="Leave blank to keep current"></label>
+          <button type="submit" class="btn btn-primary">Save Settings</button>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <script src="/admin/admin.js"></script>
+</body>
+</html>

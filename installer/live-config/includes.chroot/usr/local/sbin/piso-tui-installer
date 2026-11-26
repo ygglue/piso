@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export TERM=linux
+
+LIVE_SRC=$(findmnt -n -o SOURCE /run/live/medium 2>/dev/null || true)
+LIVE_DISK=""
+if [[ -n "$LIVE_SRC" ]]; then
+  LIVE_DISK=$(lsblk -no PKNAME "$LIVE_SRC" 2>/dev/null || true)
+fi
+
+whiptail --title "Piso WiFi Installer" --msgbox \
+  "Welcome to the Piso WiFi Appliance Installer.\n\nThis wizard will install Debian + Piso WiFi onto your Mini PC's internal drive (similar to Windows USB Setup)." 11 66
+
+# 1. Pick target internal disk (excluding live USB)
+DISK_ARGS=()
+while IFS='|' read -r name size model; do
+  [[ -z "$name" ]] && continue
+  [[ "$name" == "$LIVE_DISK" ]] && continue
+  [[ "$name" == loop* || "$name" == sr* || "$name" == zram* ]] && continue
+  DISK_ARGS+=("/dev/$name" "${size}  ${model:-Disk}")
+done < <(lsblk -dno NAME,SIZE,MODEL | awk '{name=$1; size=$2; $1=$2=""; gsub(/^ +/, "", $0); print name "|" size "|" $0}')
+
+if [[ ${#DISK_ARGS[@]} -eq 0 ]]; then
+  whiptail --title "Error" --msgbox "No internal target disks found!" 8 50
+  exit 1
+fi
+
+TARGET_DISK=$(whiptail --title "Select Target Drive" --menu \
+  "Choose the internal SSD/HDD/eMMC to install Piso WiFi onto (ALL DATA ON SELECTED DRIVE WILL BE ERASED):" \
+  16 70 6 "${DISK_ARGS[@]}" 3>&1 1>&2 2>&3)
+
+# 2. Detect Ethernet NICs
+NIC_ARGS=()
+while IFS= read -r nic; do
+  [[ -z "$nic" || "$nic" == "lo" || "$nic" == br-* || "$nic" == *.* ]] && continue
+  state=$(cat "/sys/class/net/$nic/operstate" 2>/dev/null || echo "unknown")
+  NIC_ARGS+=("$nic" "state: $state")
+done < <(ls /sys/class/net)
+
+if [[ ${#NIC_ARGS[@]} -eq 0 ]]; then
+  whiptail --title "Error" --msgbox "No Ethernet interfaces detected!" 8 50
+  exit 1
+fi
+
+# 3. Network preset
+NET_PRESET=$(whiptail --title "Network Configuration" --menu "Select your Mini PC network layout:" 16 74 3 \
+  "1" "PLDT VLAN Router Preset (WAN=untagged, LAN=vlan.22+vlan.13)" \
+  "2" "Single-NIC Custom VLANs (Trunk port)" \
+  "3" "Dual-NIC (Separate WAN & LAN Ethernet ports)" 3>&1 1>&2 2>&3)
+
+NET_MODE="single_nic_vlan"
+WAN_IFACE="${NIC_ARGS[0]}"
+WAN_VLAN=0
+LAN_VLANS="22,13"
+LAN_EXTRA=""
+
+if [[ "$NET_PRESET" == "1" ]]; then
+  if [[ ${#NIC_ARGS[@]} -gt 2 ]]; then
+    WAN_IFACE=$(whiptail --title "Select Trunk NIC" --menu "Choose the NIC plugged into the PLDT Router RPI port:" 14 64 5 "${NIC_ARGS[@]}" 3>&1 1>&2 2>&3)
+  fi
+elif [[ "$NET_PRESET" == "2" ]]; then
+  WAN_IFACE=$(whiptail --title "Select Trunk NIC" --menu "Choose the trunk Ethernet port:" 14 64 5 "${NIC_ARGS[@]}" 3>&1 1>&2 2>&3)
+  WAN_VLAN=$(whiptail --title "WAN VLAN ID" --inputbox "Enter WAN VLAN ID (0 for untagged DHCP):" 9 56 "0" 3>&1 1>&2 2>&3)
+  LAN_VLANS=$(whiptail --title "LAN VLAN IDs" --inputbox "Enter comma-separated LAN VLAN IDs for br-lan:" 9 56 "22,13" 3>&1 1>&2 2>&3)
+else
+  NET_MODE="dual_nic"
+  WAN_IFACE=$(whiptail --title "Select WAN NIC" --menu "Choose the ISP/WAN Ethernet port:" 14 64 5 "${NIC_ARGS[@]}" 3>&1 1>&2 2>&3)
+  LAN_EXTRA=$(whiptail --title "Select LAN NIC" --menu "Choose the LAN Ethernet port:" 14 64 5 "${NIC_ARGS[@]}" 3>&1 1>&2 2>&3)
+  LAN_VLANS=""
+fi
+
+LAN_CIDR=$(whiptail --title "LAN Gateway" --inputbox "Enter LAN Gateway IP/CIDR:" 9 56 "10.0.0.1/22" 3>&1 1>&2 2>&3)
+LAN_IP="${LAN_CIDR%%/*}"
+
+ISP_DOWN_MBPS=$(whiptail --title "QoS Anti-Lag Setup" --inputbox "Enter ISP Download speed in Mbps (set ~90-95% of speedtest to eliminate bufferbloat):" 10 64 "100" 3>&1 1>&2 2>&3)
+ISP_UP_MBPS=$(whiptail --title "QoS Anti-Lag Setup" --inputbox "Enter ISP Upload speed in Mbps (set ~90-95% of speedtest):" 10 64 "100" 3>&1 1>&2 2>&3)
+
+while true; do
+  ADMIN_PW=$(whiptail --title "Admin Password" --passwordbox "Set initial Admin Dashboard password (min 4 chars):" 9 58 3>&1 1>&2 2>&3)
+  if [[ ${#ADMIN_PW} -ge 4 ]]; then
+    break
+  fi
+  whiptail --title "Weak Password" --msgbox "Please enter at least 4 characters." 8 46
+done
+
+if ! whiptail --title "Confirm Installation" --yesno \
+  "Ready to wipe and install:\n\n  Target Disk : $TARGET_DISK\n  Net Mode    : $NET_MODE\n  WAN         : $WAN_IFACE (VLAN $WAN_VLAN)\n  LAN Bridge  : br-lan ($LAN_CIDR) VLANs=[$LAN_VLANS]\n\nProceed?" 14 68; then
+  exit 0
+fi
+
+clear
+echo "==> Partitioning $TARGET_DISK (GPT: BIOS + UEFI + Root)..."
+wipefs -af "$TARGET_DISK"
+parted -s "$TARGET_DISK" mklabel gpt
+parted -s "$TARGET_DISK" mkpart bios_boot 1MiB 3MiB
+parted -s "$TARGET_DISK" set 1 bios_grub on
+parted -s "$TARGET_DISK" mkpart EFI fat32 3MiB 259MiB
+parted -s "$TARGET_DISK" set 2 esp on
+parted -s "$TARGET_DISK" mkpart root ext4 259MiB 100%
+partprobe "$TARGET_DISK"
+sleep 2
+
+if [[ "$TARGET_DISK" == *nvme* || "$TARGET_DISK" == *mmcblk* ]]; then
+  P_EFI="${TARGET_DISK}p2"
+  P_ROOT="${TARGET_DISK}p3"
+else
+  P_EFI="${TARGET_DISK}2"
+  P_ROOT="${TARGET_DISK}3"
+fi
+
+mkfs.vfat -F32 "$P_EFI"
+mkfs.ext4 -F -L piso-root "$P_ROOT"
+
+mount "$P_ROOT" /mnt
+mkdir -p /mnt/boot/efi
+mount "$P_EFI" /mnt/boot/efi
+
+echo "==> Copying system files to $TARGET_DISK..."
+rsync -aAXH --info=progress2 \
+  --exclude=/dev/* \
+  --exclude=/proc/* \
+  --exclude=/sys/* \
+  --exclude=/tmp/* \
+  --exclude=/run/* \
+  --exclude=/mnt/* \
+  --exclude=/media/* \
+  --exclude=/lost+found \
+  --exclude=/lib/live/* \
+  / /mnt/
+
+mkdir -p /mnt/{dev,proc,sys,tmp,run,var/lib/piso,etc/piso/portal}
+
+ROOT_UUID=$(blkid -s UUID -o value "$P_ROOT")
+EFI_UUID=$(blkid -s UUID -o value "$P_EFI")
+
+cat > /mnt/etc/fstab <<EOF
+UUID=${ROOT_UUID} / ext4 errors=remount-ro 0 1
+UUID=${EFI_UUID} /boot/efi vfat umask=0077 0 1
+EOF
+
+echo "piso-gw" > /mnt/etc/hostname
+cat > /mnt/etc/hosts <<EOF
+127.0.0.1 localhost piso-gw
+${LAN_IP} piso.local piso-gw
+EOF
+
+# Network configuration (/etc/network/interfaces)
+{
+  echo "auto lo"
+  echo "iface lo inet loopback"
+  echo ""
+  if [[ "$NET_MODE" == "single_nic_vlan" ]]; then
+    if [[ "$WAN_VLAN" == "0" || -z "$WAN_VLAN" ]]; then
+      echo "auto ${WAN_IFACE}"
+      echo "iface ${WAN_IFACE} inet dhcp"
+    else
+      echo "auto ${WAN_IFACE}"
+      echo "iface ${WAN_IFACE} inet manual"
+      echo ""
+      echo "auto ${WAN_IFACE}.${WAN_VLAN}"
+      echo "iface ${WAN_IFACE}.${WAN_VLAN} inet dhcp"
+      echo "    vlan-raw-device ${WAN_IFACE}"
+    fi
+    echo ""
+    BR_PORTS=""
+    IFS=',' read -ra VIDS <<< "$LAN_VLANS"
+    for vid in "${VIDS[@]}"; do
+      vid=$(echo "$vid" | xargs)
+      [[ -z "$vid" ]] && continue
+      echo "auto ${WAN_IFACE}.${vid}"
+      echo "iface ${WAN_IFACE}.${vid} inet manual"
+      echo "    vlan-raw-device ${WAN_IFACE}"
+      echo ""
+      BR_PORTS+="${WAN_IFACE}.${vid} "
+    done
+    echo "auto br-lan"
+    echo "iface br-lan inet static"
+    echo "    address ${LAN_CIDR}"
+    echo "    bridge_ports ${BR_PORTS}"
+    echo "    bridge_stp off"
+    echo "    bridge_fd 0"
+  else
+    echo "auto ${WAN_IFACE}"
+    echo "iface ${WAN_IFACE} inet dhcp"
+    echo ""
+    echo "auto br-lan"
+    echo "iface br-lan inet static"
+    echo "    address ${LAN_CIDR}"
+    echo "    bridge_ports ${LAN_EXTRA}"
+    echo "    bridge_stp off"
+    echo "    bridge_fd 0"
+  fi
+} > /mnt/etc/network/interfaces
+
+cat > /mnt/etc/sysctl.d/99-piso.conf <<EOF
+net.ipv4.ip_forward=1
+net.core.default_qdisc=fq_codel
+net.ipv4.tcp_congestion_control=bbr
+net.ipv4.tcp_fastopen=3
+net.ipv4.tcp_mtu_probing=1
+net.netfilter.nf_conntrack_max=131072
+net.netfilter.nf_conntrack_tcp_timeout_established=1800
+net.netfilter.nf_conntrack_udp_timeout=30
+net.netfilter.nf_conntrack_udp_timeout_stream=120
+net.netfilter.nf_conntrack_tcp_timeout_time_wait=30
+net.core.netdev_max_backlog=4096
+net.core.somaxconn=4096
+net.ipv4.neigh.default.gc_thresh1=1024
+net.ipv4.neigh.default.gc_thresh2=2048
+net.ipv4.neigh.default.gc_thresh3=4096
+EOF
+
+# Compute DHCP range from LAN_IP first 3 octets (works nicely for /22 or /24)
+PREFIX="${LAN_IP%.*}"
+cat > /mnt/etc/dnsmasq.d/piso.conf <<EOF
+interface=br-lan
+bind-interfaces
+dhcp-range=${PREFIX}.20,${PREFIX}.250,12h
+dhcp-option=option:router,${LAN_IP}
+dhcp-option=option:dns-server,${LAN_IP}
+dhcp-option=114,http://${LAN_IP}/capport
+cache-size=10000
+min-cache-ttl=300
+neg-ttl=60
+dns-forward-max=512
+all-servers
+server=1.1.1.1
+server=8.8.8.8
+server=9.9.9.9
+EOF
+
+# Write /etc/piso/config.yaml
+LAN_YAML="[]"
+if [[ -n "$LAN_VLANS" ]]; then
+  LAN_YAML="[${LAN_VLANS}]"
+fi
+cat > /mnt/etc/piso/config.yaml <<EOF
+listen_addr: ":80"
+db_path: "/var/lib/piso/piso.db"
+portal_override_dir: "/etc/piso/portal"
+portal_title: "Piso WiFi"
+network:
+  mode: "${NET_MODE}"
+  wan_iface: "${WAN_IFACE}"
+  wan_vlan_id: ${WAN_VLAN:-0}
+  lan_bridge: "br-lan"
+  lan_vlans: ${LAN_YAML}
+  lan_extra_ifaces: []
+  lan_gateway_ip: "${LAN_IP}"
+  lan_cidr: "${LAN_CIDR}"
+  dnsmasq_leases_path: "/var/lib/misc/dnsmasq.leases"
+session:
+  coin_lock_timeout_sec: 60
+  offline_grace_sec: 45
+  default_up_kbps: 5000
+  default_down_kbps: 15000
+qos:
+  enabled: true
+  isp_down_mbps: ${ISP_DOWN_MBPS:-100}
+  isp_up_mbps: ${ISP_UP_MBPS:-100}
+  bulk_threshold_mb: 10
+  interactive_web_boost: true
+  mss_clamping: true
+  game_presets:
+    - mlbb
+    - codm
+    - wildrift
+    - pubgm
+EOF
+
+echo "==> Initializing database & admin password..."
+mount --bind /dev /mnt/dev
+mount --bind /proc /mnt/proc
+mount --bind /sys /mnt/sys
+
+chroot /mnt /usr/local/bin/pisod --config /etc/piso/config.yaml --set-admin-password "$ADMIN_PW"
+
+echo "==> Installing bootloader (BIOS + UEFI)..."
+chroot /mnt systemctl disable piso-installer.service || true
+chroot /mnt systemctl enable pisod.service dnsmasq.service
+chroot /mnt grub-install --target=i386-pc "$TARGET_DISK" || true
+chroot /mnt grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=piso --removable --no-nvram || true
+chroot /mnt update-grub
+
+umount /mnt/sys /mnt/proc /mnt/dev /mnt/boot/efi /mnt
+
+whiptail --title "Installation Complete" --msgbox \
+  "Piso WiFi has been installed!\n\nPlease UNPLUG the USB drive now, then press OK to reboot.\n\nAdmin URL: http://${LAN_IP}/admin" 12 62
+
+reboot

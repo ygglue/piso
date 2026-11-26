@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Piso WiFi</title>
+  <link rel="stylesheet" href="/portal.css">
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <h1 id="portal-title">Piso WiFi</h1>
+      <span id="status-badge" class="badge badge-idle">Connecting...</span>
+    </header>
+
+    <div id="announcement" class="announcement hidden"></div>
+
+    <section class="card timer-card">
+      <div class="label">Remaining Time</div>
+      <div id="timer-display" class="timer">00:00:00</div>
+      <div id="device-meta" class="meta">Detecting device...</div>
+    </section>
+
+    <section class="card actions-card">
+      <div id="vendo-select-wrap" class="vendo-select hidden">
+        <label for="vendo-select">Select Vendo Box</label>
+        <select id="vendo-select"></select>
+      </div>
+
+      <button id="btn-insert-coin" class="btn btn-primary">Insert Coin</button>
+
+      <div id="coin-modal" class="coin-panel hidden">
+        <div class="coin-pulse">Slot Active — Drop Coins Now</div>
+        <div class="coin-stats">
+          <span>Inserted: <strong id="coin-inserted">₱0</strong></span>
+          <span>Closes in <strong id="coin-countdown">60s</strong></span>
+        </div>
+        <button id="btn-coin-done" class="btn btn-success">Done / Connect</button>
+      </div>
+
+      <div class="row-actions">
+        <button id="btn-pause" class="btn btn-secondary hidden">Pause Time</button>
+        <button id="btn-resume" class="btn btn-success hidden">Resume Time</button>
+      </div>
+
+      <form id="voucher-form" class="voucher-row">
+        <input id="voucher-input" type="text" placeholder="Enter voucher code" autocomplete="off">
+        <button type="submit" class="btn btn-secondary">Redeem</button>
+      </form>
+      <div id="toast" class="toast hidden"></div>
+    </section>
+
+    <section class="card rates-card">
+      <h2>Rates</h2>
+      <div id="rates-list" class="rates-grid"></div>
+    </section>
+
+    <details id="dev-panel" class="card dev-panel hidden">
+      <summary>Dev Simulator (Mock Network)</summary>
+      <div class="dev-actions">
+        <button type="button" class="btn btn-sm" onclick="devDropCoin(1)">+ ₱1</button>
+        <button type="button" class="btn btn-sm" onclick="devDropCoin(5)">+ ₱5</button>
+        <button type="button" class="btn btn-sm" onclick="devDropCoin(10)">+ ₱10</button>
+        <button type="button" class="btn btn-sm" onclick="devRoam(false)">Switch AP (Keep Storage)</button>
+        <button type="button" class="btn btn-sm" onclick="devRoam(true)">Switch AP (Wipe Storage)</button>
+      </div>
+    </details>
+  </main>
+
+  <script src="/api/portal/id.js"></script>
+  <script src="/portal.js"></script>
+</body>
+</html>

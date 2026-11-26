@@ -1,0 +1,14 @@
+[Unit]
+Description=Piso WiFi Captive Portal & Controller
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/pisod --config /etc/piso/config.yaml
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

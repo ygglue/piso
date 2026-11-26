@@ -1,0 +1,34 @@
+name: Build Piso WiFi USB Installer ISO
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Run Go unit tests
+        working-directory: server
+        run: go test -v ./...
+
+      - name: Install live-build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y live-build debootstrap xorriso squashfs-tools syslinux-utils isolinux
+
+      - name: Build bootable USB ISO
+        run: sudo ./installer/build-iso.sh
+
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: piso-installer-amd64-iso
+          path: bin/piso-installer-amd64.iso

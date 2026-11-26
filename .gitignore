@@ -1,0 +1,9 @@
+bin/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.iso
+.pio/
+installer/work/
+.DS_Store

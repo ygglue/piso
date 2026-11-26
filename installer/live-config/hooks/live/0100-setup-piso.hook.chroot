@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+chmod +x /usr/local/bin/pisod
+chmod +x /usr/local/sbin/piso-tui-installer
+
+# Load 802.1Q VLAN, IFB upload shaping, CAKE SQM, and BBR kernel modules automatically
+cat >> /etc/modules <<EOF
+8021q
+ifb
+sch_cake
+tcp_bbr
+EOF
+
+# Enable TUI installer on live USB boot; disable appliance services while running live installer
+systemctl enable piso-installer.service
+systemctl disable pisod.service || true
+systemctl disable dnsmasq.service || true
+
+# Allow SSH root login with password on LAN if admin wants maintenance access
+sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config || true
