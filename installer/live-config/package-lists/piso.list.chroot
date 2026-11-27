@@ -8,6 +8,15 @@ nftables
 dnsmasq
 iproute2
 isc-dhcp-client
+kmod
+procps
+util-linux
+fdisk
+initramfs-tools
+iputils-ping
+firmware-realtek
+firmware-misc-nonfree
+firmware-linux-free
 whiptail
 parted
 dosfstools

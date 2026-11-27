@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -19,6 +20,8 @@ import (
 	"piso/server/internal/network"
 	"piso/server/internal/session"
 	"piso/server/internal/subvendo"
+	"piso/server/internal/updater"
+	"piso/server/internal/version"
 	"piso/server/internal/web"
 )
 
@@ -29,7 +32,15 @@ func main() {
 	dbOverride := flag.String("db", "", "Override SQLite database path")
 	hashPW := flag.String("hash-password", "", "Print bcrypt hash for password and exit")
 	setAdminPW := flag.String("set-admin-password", "", "Set admin password in database and exit")
+	showVersion := flag.Bool("version", false, "Print version and exit")
+	selfTest := flag.Bool("self-test", false, "Run pre-flight self-test and exit")
+	rollbackFlag := flag.Bool("rollback", false, "Rollback pending update using marker and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(version.Version)
+		return
+	}
 
 	if *hashPW != "" {
 		hash, err := bcrypt.GenerateFromPassword([]byte(*hashPW), bcrypt.DefaultCost)
@@ -53,6 +64,38 @@ func main() {
 	}
 	if *dbOverride != "" {
 		cfg.DBPath = *dbOverride
+	}
+
+	if *rollbackFlag {
+		if err := updater.RollbackFromMarker(cfg.Update.PendingMarkerPath); err != nil {
+			log.Fatalf("rollback failed: %v", err)
+		}
+		fmt.Println("Rollback completed.")
+		return
+	}
+
+	if *selfTest {
+		if _, err := network.BuildNFTRuleset(cfg); err != nil {
+			log.Fatalf("self-test nft ruleset failed: %v", err)
+		}
+		if err := web.HasEmbeddedAssets(); err != nil {
+			log.Fatalf("self-test embedded assets failed: %v", err)
+		}
+		testDBPath := cfg.DBPath
+		if testDBPath == "" {
+			testDBPath = ":memory:"
+		}
+		stStore, err := db.Open(testDBPath)
+		if err != nil {
+			log.Fatalf("self-test db open failed: %v", err)
+		}
+		_, err = stStore.GetSetting("admin_username")
+		_ = stStore.Close()
+		if err != nil {
+			log.Fatalf("self-test settings query failed: %v", err)
+		}
+		fmt.Printf("SELF_TEST_OK %s\n", version.Version)
+		return
 	}
 
 	store, err := db.Open(cfg.DBPath)
@@ -91,23 +134,31 @@ func main() {
 		log.Printf("warning: restore authorized clients: %v", err)
 	}
 
-	hub := subvendo.NewHub(store, sessMgr, netCtrl, cfg)
-	srv := web.NewServer(cfg, *cfgPath, store, netCtrl, matcher, sessMgr, hub, *devMode)
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	hub := subvendo.NewHub(store, sessMgr, netCtrl, cfg)
+	updMgr := updater.NewManager(cfg, *devMode)
+	srv := web.NewServer(cfg, *cfgPath, store, netCtrl, matcher, sessMgr, hub, updMgr, *devMode, stop)
+
 	go sessMgr.RunTicker(ctx)
 
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		log.Fatalf("listen %s: %v", cfg.ListenAddr, err)
+	}
+
+	// Only clear pending update marker once DB, network controller, and TCP listener all succeed.
+	updater.ClearPendingMarker(cfg.Update.PendingMarkerPath)
+
 	httpSrv := &http.Server{
-		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	go func() {
-		log.Printf("pisod listening on %s (dev=%v, mode=%s)", cfg.ListenAddr, *devMode, cfg.Network.Mode)
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Printf("pisod v%s listening on %s (dev=%v, mode=%s)", version.Version, cfg.ListenAddr, *devMode, cfg.Network.Mode)
+		if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server error: %v", err)
 		}
 	}()

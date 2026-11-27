@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/pisod --config /etc/piso/config.yaml
+ExecStopPost=/usr/local/sbin/piso-update-guard
 Restart=always
 RestartSec=3
 LimitNOFILE=65536

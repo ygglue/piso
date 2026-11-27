@@ -7,3 +7,5 @@ data/
 .pio/
 installer/work/
 .DS_Store
+update-priv.key
+*.priv.key

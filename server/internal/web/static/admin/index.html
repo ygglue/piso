@@ -4,194 +4,385 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Piso WiFi Admin</title>
+  <link rel="stylesheet" href="/admin/vendor/xterm.css">
   <link rel="stylesheet" href="/admin/admin.css">
 </head>
 <body>
   <div id="login-view" class="login-wrap">
-    <form id="login-form" class="card login-card">
-      <h1>Piso WiFi Admin</h1>
-      <p class="muted">Default: admin / admin123</p>
-      <input id="login-user" type="text" placeholder="Username" value="admin" required>
-      <input id="login-pass" type="password" placeholder="Password" required>
+    <form id="login-form" class="login-card">
+      <div class="login-brand">
+        <div class="brand-badge">
+          <svg class="icon icon-lg"><use href="/admin/icons.svg?v=3#ph-wifi-high-fill"></use></svg>
+        </div>
+        <div>
+          <h1>Piso WiFi Admin</h1>
+          <div class="muted">Mini PC Gateway Console</div>
+        </div>
+      </div>
+
+      <div class="input-icon-wrap">
+        <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-users-three-fill"></use></svg>
+        <input id="login-user" type="text" placeholder="Username" value="admin" required>
+      </div>
+      <div class="input-icon-wrap">
+        <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-lock-key-fill"></use></svg>
+        <input id="login-pass" type="password" placeholder="Password" required>
+      </div>
       <button type="submit" class="btn btn-primary">Sign In</button>
       <div id="login-err" class="err hidden"></div>
     </form>
   </div>
 
   <div id="app-view" class="app hidden">
-    <aside class="sidebar">
-      <div class="brand">Piso Admin</div>
-      <nav id="nav">
-        <button data-tab="overview" class="active">Overview</button>
-        <button data-tab="users">Users &amp; Devices</button>
-        <button data-tab="rates">Rates</button>
-        <button data-tab="vouchers">Vouchers</button>
-        <button data-tab="subvendos">Sub-Vendos</button>
-        <button data-tab="sales">Sales Log</button>
-        <button data-tab="qos">QoS &amp; Optimization</button>
-        <button data-tab="settings">Settings &amp; Network</button>
+    <div id="sidebar-overlay" class="sidebar-overlay"></div>
+
+    <aside id="sidebar" class="sidebar">
+      <div class="brand-row">
+        <div class="brand-badge">
+          <svg class="icon"><use href="/admin/icons.svg?v=3#ph-wifi-high-fill"></use></svg>
+        </div>
+        <div>
+          <div class="brand-title">Piso WiFi</div>
+          <div id="sb-version" class="brand-ver">v1.0.0</div>
+        </div>
+      </div>
+
+      <nav id="nav" class="nav-groups">
+        <div class="nav-group">
+          <div class="nav-heading">Monitor</div>
+          <button data-tab="overview" data-title="Overview" data-icon="squares-four-fill" class="nav-btn active">
+            <svg class="icon"><use href="/admin/icons.svg?v=3#ph-squares-four-fill"></use></svg> Overview
+          </button>
+          <button data-tab="users" data-title="Users & Devices" data-icon="users-three-fill" class="nav-btn">
+            <svg class="icon"><use href="/admin/icons.svg?v=3#ph-users-three-fill"></use></svg> Users &amp; Devices
+          </button>
+          <button data-tab="sales" data-title="Sales Log" data-icon="receipt-fill" class="nav-btn">
+            <svg class="icon"><use href="/admin/icons.svg?v=3#ph-receipt-fill"></use></svg> Sales Log
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-heading">Manage</div>
+          <button data-tab="rates" data-title="Rates" data-icon="coins-fill" class="nav-btn">
+            <svg class="icon"><use href="/admin/icons.svg?v=3#ph-coins-fill"></use></svg> Rates
+          </button>
+          <button data-tab="vouchers" data-title="Vouchers" data-icon="ticket-fill" class="nav-btn">
+            <svg class="icon"><use href="/admin/icons.svg?v=3#ph-ticket-fill"></use></svg> Vouchers
+          </button>
+          <button data-tab="subvendos" data-title="Sub-Vendos" data-icon="broadcast-fill" class="nav-btn">
+            <svg class="icon"><use href="/admin/icons.svg?v=3#ph-broadcast-fill"></use></svg> Sub-Vendos
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-heading">System</div>
+          <button data-tab="qos" data-title="QoS & Optimization" data-icon="game-controller-fill" class="nav-btn">
+            <svg class="icon"><use href="/admin/icons.svg?v=3#ph-game-controller-fill"></use></svg> QoS &amp; Optimization
+          </button>
+          <button data-tab="settings" data-title="Settings & Network" data-icon="sliders-horizontal-fill" class="nav-btn">
+            <svg class="icon"><use href="/admin/icons.svg?v=3#ph-sliders-horizontal-fill"></use></svg> Settings &amp; Network
+          </button>
+          <button data-tab="system" data-title="System & Update" data-icon="shield-check-fill" class="nav-btn">
+            <svg class="icon"><use href="/admin/icons.svg?v=3#ph-shield-check-fill"></use></svg> System &amp; Update
+          </button>
+          <button data-tab="terminal" data-title="Terminal" data-icon="terminal-window-fill" class="nav-btn">
+            <svg class="icon"><use href="/admin/icons.svg?v=3#ph-terminal-window-fill"></use></svg> Terminal
+          </button>
+        </div>
       </nav>
-      <button id="btn-logout" class="btn btn-sm">Sign Out</button>
+
+      <div class="sidebar-foot">
+        <div class="gw-chip"><span>WAN</span><code id="sb-wan">-</code></div>
+        <div class="gw-chip"><span>LAN</span><code id="sb-lan">-</code></div>
+        <button id="btn-logout" class="btn btn-sm" type="button">
+          <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-sign-out-fill"></use></svg> Sign Out
+        </button>
+      </div>
     </aside>
 
-    <main class="content">
-      <section id="tab-overview" class="tab">
-        <h2>Overview</h2>
-        <div id="stats-grid" class="stats-grid"></div>
-        <div class="card">
-          <h3>Active Network Topology</h3>
-          <pre id="net-info" class="code-box"></pre>
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-mobile-menu" class="btn btn-icon mobile-menu-btn" type="button" aria-label="Menu">
+            <svg class="icon"><use id="mobile-menu-icon-use" href="/admin/icons.svg?v=3#ph-squares-four-fill"></use></svg>
+          </button>
+          <h2 id="topbar-title" class="topbar-title">Overview</h2>
         </div>
-      </section>
-
-      <section id="tab-users" class="tab hidden">
-        <div class="row-between">
-          <h2>Users &amp; Devices</h2>
-          <input id="user-search" type="search" placeholder="Search name, model, MAC, IP..." style="max-width:280px">
+        <div class="topbar-right">
+          <span class="live-pill"><span class="live-dot"></span><span id="topbar-status">Ready</span></span>
+          <button id="btn-refresh-tab" class="btn btn-sm" type="button">
+            <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-arrows-clockwise-fill"></use></svg> Refresh
+          </button>
         </div>
-        <div class="table-wrap card">
-          <table>
-            <thead>
-              <tr>
-                <th>User / Device</th>
-                <th>Status</th>
-                <th>Remaining</th>
-                <th>MAC (History)</th>
-                <th>Spent</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody id="users-tbody"></tbody>
-          </table>
-        </div>
-      </section>
+      </header>
 
-      <section id="tab-rates" class="tab hidden">
-        <h2>Rates</h2>
-        <form id="rate-form" class="card form-row">
-          <input id="rate-php" type="number" placeholder="₱ Amount" required min="1">
-          <input id="rate-mins" type="number" placeholder="Minutes" required min="1">
-          <input id="rate-label" type="text" placeholder="Label (e.g. 1 Hour)">
-          <input id="rate-down" type="number" placeholder="Down Kbps (e.g. 15000)" value="15000">
-          <button type="submit" class="btn btn-primary">Save Rate</button>
-        </form>
-        <div class="table-wrap card">
-          <table>
-            <thead><tr><th>Amount</th><th>Duration</th><th>Label</th><th>Speed (Up/Down)</th><th></th></tr></thead>
-            <tbody id="rates-tbody"></tbody>
-          </table>
-        </div>
-      </section>
-
-      <section id="tab-vouchers" class="tab hidden">
-        <h2>Vouchers</h2>
-        <form id="voucher-gen-form" class="card form-row">
-          <input id="v-count" type="number" placeholder="Qty" value="5" min="1" max="50">
-          <input id="v-mins" type="number" placeholder="Minutes" value="60" min="1">
-          <input id="v-prefix" type="text" placeholder="Prefix" value="PISO-">
-          <button type="submit" class="btn btn-primary">Generate</button>
-        </form>
-        <div class="table-wrap card">
-          <table>
-            <thead><tr><th>Code</th><th>Duration</th><th>Status</th><th></th></tr></thead>
-            <tbody id="vouchers-tbody"></tbody>
-          </table>
-        </div>
-      </section>
-
-      <section id="tab-subvendos" class="tab hidden">
-        <h2>ESP8266 Sub-Vendos</h2>
-        <form id="vendo-form" class="card form-row">
-          <input id="sv-name" type="text" placeholder="Name (e.g. Gate Box)" required>
-          <input id="sv-code" type="text" placeholder="Code (e.g. vendo-2)" required>
-          <input id="sv-loc" type="text" placeholder="Location">
-          <button type="submit" class="btn btn-primary">Add Sub-Vendo</button>
-        </form>
-        <div class="table-wrap card">
-          <table>
-            <thead><tr><th>Status</th><th>Name / Code</th><th>Location</th><th>IP / RSSI</th><th>Secret</th><th></th></tr></thead>
-            <tbody id="vendos-tbody"></tbody>
-          </table>
-        </div>
-      </section>
-
-      <section id="tab-sales" class="tab hidden">
-        <h2>Sales &amp; Time Log</h2>
-        <div class="table-wrap card">
-          <table>
-            <thead><tr><th>Time</th><th>User</th><th>Type</th><th>Sub-Vendo</th><th>Amount</th><th>Delta</th><th>Note</th></tr></thead>
-            <tbody id="sales-tbody"></tbody>
-          </table>
-        </div>
-      </section>
-
-      <section id="tab-qos" class="tab hidden">
-        <h2>QoS &amp; Network Optimization</h2>
-        <form id="qos-form" class="card form-stack">
-          <label class="toggle-row">
-            <input id="qos-enabled" type="checkbox">
-            <span>Enable Smart QoS &amp; Anti-Lag (CAKE SQM + DSCP + BBR)</span>
-          </label>
-
-          <div class="form-row">
-            <label>ISP Download (Mbps) <input id="qos-down" type="number" min="1" required></label>
-            <label>ISP Upload (Mbps) <input id="qos-up" type="number" min="1" required></label>
+      <main class="content">
+        <section id="tab-overview" class="tab">
+          <div id="stats-grid" class="stats-grid"></div>
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title">
+                <svg class="icon" style="color:var(--accent)"><use href="/admin/icons.svg?v=3#ph-broadcast-fill"></use></svg>
+                Network &amp; VLAN Topology
+              </div>
+            </div>
+            <div id="net-info" class="net-grid"></div>
           </div>
-          <p class="muted">Set to ~90–95% of your PLDT speedtest result so the Mini PC controls queues instead of the modem.</p>
+        </section>
 
-          <label>Bulk Download Demotion Threshold (MB)
-            <input id="qos-bulk" type="number" min="1" required>
-          </label>
-          <p class="muted">HTTP/HTTPS/QUIC transfers larger than this automatically drop to lowest Bulk priority (CS1).</p>
-
-          <label class="toggle-row">
-            <input id="qos-web-boost" type="checkbox">
-            <span>Interactive Web Boost (first 512 KB of web/API traffic gets AF41 priority)</span>
-          </label>
-
-          <label class="toggle-row">
-            <input id="qos-mss" type="checkbox">
-            <span>TCP MSS Clamping (prevents MTU stall on Fiber / VLAN links)</span>
-          </label>
-
-          <div>
-            <div class="muted" style="margin-bottom:8px">Gaming Priority Presets (EF / Highest Priority)</div>
-            <div id="qos-presets" class="check-grid"></div>
-          </div>
-
-          <label>Custom UDP Game Ports (comma-separated, e.g. 27015-27030, 3074)
-            <input id="qos-udp" type="text" placeholder="Optional">
-          </label>
-          <label>Custom TCP Game Ports (comma-separated)
-            <input id="qos-tcp" type="text" placeholder="Optional">
-          </label>
-
+        <section id="tab-users" class="tab hidden">
           <div class="row-between">
-            <button type="submit" class="btn btn-primary">Save &amp; Apply Live</button>
-            <span id="qos-msg" class="muted"></span>
+            <div id="user-filters" class="filter-pills">
+              <button data-ufilter="all" class="filter-pill active" type="button">All</button>
+              <button data-ufilter="active" class="filter-pill" type="button">Active</button>
+              <button data-ufilter="paused" class="filter-pill" type="button">Paused</button>
+              <button data-ufilter="vip" class="filter-pill" type="button">VIP</button>
+              <button data-ufilter="banned" class="filter-pill" type="button">Banned</button>
+            </div>
+            <div class="input-icon-wrap" style="min-width:250px">
+              <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-magnifying-glass-fill"></use></svg>
+              <input id="user-search" type="search" placeholder="Search name, model, MAC, IP...">
+            </div>
           </div>
-        </form>
-      </section>
+          <div class="table-wrap card">
+            <table>
+              <thead>
+                <tr>
+                  <th>User / Device</th>
+                  <th>Status</th>
+                  <th>Remaining</th>
+                  <th>MAC / IP</th>
+                  <th>Spent</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="users-tbody"></tbody>
+            </table>
+          </div>
+        </section>
 
-      <section id="tab-settings" class="tab hidden">
-        <h2>Settings &amp; Network</h2>
-        <form id="settings-form" class="card form-stack">
-          <label>Portal Title <input id="set-title" type="text"></label>
-          <label>Announcement Banner <input id="set-announce" type="text" placeholder="Optional banner message"></label>
-          <label>Allow Customers to Pause Time
-            <select id="set-pause"><option value="true">Yes</option><option value="false">No</option></select>
-          </label>
-          <div class="form-row">
-            <label>Default Upload (Kbps) <input id="set-up" type="number"></label>
-            <label>Default Download (Kbps) <input id="set-down" type="number"></label>
+        <section id="tab-rates" class="tab hidden">
+          <form id="rate-form" class="card form-row">
+            <label class="field-label">Amount (₱)<input id="rate-php" type="number" placeholder="5" required min="1"></label>
+            <label class="field-label">Minutes<input id="rate-mins" type="number" placeholder="60" required min="1"></label>
+            <label class="field-label">Label<input id="rate-label" type="text" placeholder="1 Hour"></label>
+            <label class="field-label">Down (Kbps)<input id="rate-down" type="number" value="15000"></label>
+            <button type="submit" class="btn btn-primary">
+              <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-plus-circle-fill"></use></svg> Save Rate
+            </button>
+          </form>
+          <div class="table-wrap card">
+            <table>
+              <thead><tr><th>Amount</th><th>Duration</th><th>Label</th><th>Speed (Up/Down)</th><th></th></tr></thead>
+              <tbody id="rates-tbody"></tbody>
+            </table>
           </div>
-          <label>New Admin Password <input id="set-pw" type="password" placeholder="Leave blank to keep current"></label>
-          <button type="submit" class="btn btn-primary">Save Settings</button>
-        </form>
-      </section>
-    </main>
+        </section>
+
+        <section id="tab-vouchers" class="tab hidden">
+          <div class="row-between">
+            <div id="voucher-filters" class="filter-pills">
+              <button data-vfilter="all" class="filter-pill active" type="button">All</button>
+              <button data-vfilter="unused" class="filter-pill" type="button">Unused</button>
+              <button data-vfilter="redeemed" class="filter-pill" type="button">Redeemed</button>
+            </div>
+          </div>
+          <form id="voucher-gen-form" class="card form-row">
+            <label class="field-label">Qty<input id="v-count" type="number" value="5" min="1" max="50"></label>
+            <label class="field-label">Minutes<input id="v-mins" type="number" value="60" min="1"></label>
+            <label class="field-label">Prefix<input id="v-prefix" type="text" value="PISO-"></label>
+            <button type="submit" class="btn btn-primary">
+              <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-ticket-fill"></use></svg> Generate
+            </button>
+          </form>
+          <div class="table-wrap card">
+            <table>
+              <thead><tr><th>Code</th><th>Duration</th><th>Status</th><th></th></tr></thead>
+              <tbody id="vouchers-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="tab-subvendos" class="tab hidden">
+          <form id="vendo-form" class="card form-row">
+            <label class="field-label">Name<input id="sv-name" type="text" placeholder="Gate Box" required></label>
+            <label class="field-label">Code<input id="sv-code" type="text" placeholder="vendo-2" required></label>
+            <label class="field-label">Location<input id="sv-loc" type="text" placeholder="Front Gate"></label>
+            <button type="submit" class="btn btn-primary">
+              <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-plus-circle-fill"></use></svg> Add Sub-Vendo
+            </button>
+          </form>
+          <div class="table-wrap card">
+            <table>
+              <thead><tr><th>Status</th><th>Name / Code</th><th>Location</th><th>IP / RSSI</th><th>Secret</th><th></th></tr></thead>
+              <tbody id="vendos-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="tab-sales" class="tab hidden">
+          <div class="table-wrap card">
+            <table>
+              <thead><tr><th>Time</th><th>User</th><th>Type</th><th>Sub-Vendo</th><th>Amount</th><th>Delta</th><th>Note</th></tr></thead>
+              <tbody id="sales-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="tab-qos" class="tab hidden">
+          <form id="qos-form" class="card form-stack">
+            <label class="toggle-row">
+              <span>Enable Smart QoS &amp; Anti-Lag (CAKE SQM + DSCP + BBR)</span>
+              <input id="qos-enabled" type="checkbox">
+            </label>
+
+            <div class="form-row">
+              <label class="field-label">ISP Download (Mbps)<input id="qos-down" type="number" min="1" required></label>
+              <label class="field-label">ISP Upload (Mbps)<input id="qos-up" type="number" min="1" required></label>
+              <label class="field-label">Bulk Demotion (MB)<input id="qos-bulk" type="number" min="1" required></label>
+            </div>
+            <p class="muted">Set ISP speeds to ~90–95% of your actual speedtest result so the Mini PC controls queues instead of the modem.</p>
+
+            <label class="toggle-row">
+              <span>Interactive Web Boost (first 512 KB of web/API flows get AF41)</span>
+              <input id="qos-web-boost" type="checkbox">
+            </label>
+
+            <label class="toggle-row">
+              <span>TCP MSS Clamping (prevents MTU stalls on Fiber / VLAN links)</span>
+              <input id="qos-mss" type="checkbox">
+            </label>
+
+            <div>
+              <div class="field-label" style="margin-bottom:6px">Gaming Priority Presets (EF Voice Tin)</div>
+              <div id="qos-presets" class="check-grid"></div>
+            </div>
+
+            <div class="form-row">
+              <label class="field-label" style="flex:1">Custom UDP Ports<input id="qos-udp" type="text" placeholder="27015-27030, 3074"></label>
+              <label class="field-label" style="flex:1">Custom TCP Ports<input id="qos-tcp" type="text" placeholder="Optional"></label>
+            </div>
+
+            <div class="row-between" style="margin-bottom:0">
+              <button type="submit" class="btn btn-primary">
+                <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-check-circle-fill"></use></svg> Save &amp; Apply Live
+              </button>
+              <span id="qos-msg" class="muted"></span>
+            </div>
+          </form>
+        </section>
+
+        <section id="tab-settings" class="tab hidden">
+          <form id="settings-form" class="card form-stack">
+            <label>Portal Title <input id="set-title" type="text"></label>
+            <label>Announcement Banner <input id="set-announce" type="text" placeholder="Optional banner message"></label>
+            <label>Allow Customers to Pause Time
+              <select id="set-pause"><option value="true">Yes</option><option value="false">No</option></select>
+            </label>
+            <div class="form-row">
+              <label class="field-label" style="flex:1">Default Upload (Kbps)<input id="set-up" type="number"></label>
+              <label class="field-label" style="flex:1">Default Download (Kbps)<input id="set-down" type="number"></label>
+            </div>
+            <label>New Admin Password <input id="set-pw" type="password" placeholder="Leave blank to keep current"></label>
+            <div>
+              <button type="submit" class="btn btn-primary">
+                <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-check-circle-fill"></use></svg> Save Settings
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <section id="tab-system" class="tab hidden">
+          <div id="sys-rollback-warn" class="card warn-box hidden"></div>
+
+          <div id="sys-info" class="stats-grid"></div>
+
+          <div class="card form-stack step-card">
+            <div class="step-head"><span class="step-num">1</span><h3>Backup Configs &amp; Data</h3></div>
+            <p class="muted">Creates a consistent SQLite snapshot (users, vouchers, sales logs, sub-vendos, rates), config.yaml, and custom portal files.</p>
+            <div class="form-row">
+              <button id="btn-backup-prepare" type="button" class="btn btn-primary">
+                <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-download-simple-fill"></use></svg> Download Full Backup (.tar.gz)
+              </button>
+              <span id="backup-status" class="muted"></span>
+            </div>
+            <label class="toggle-row">
+              <span>I have saved the backup file on my device</span>
+              <input id="backup-confirmed" type="checkbox" disabled>
+            </label>
+          </div>
+
+          <div class="card form-stack step-card">
+            <div class="step-head"><span class="step-num">2</span><h3>Upload &amp; Verify Update File</h3></div>
+            <p class="muted">Manual updates only. Verifies Ed25519 signature, architecture, SHA-256, and live DB pre-flight self-test before touching anything.</p>
+            <div class="form-row">
+              <input id="update-file" type="file" accept=".tar.gz,.tgz,application/gzip">
+              <button id="btn-update-verify" type="button" class="btn btn-primary">
+                <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-upload-simple-fill"></use></svg> Upload &amp; Verify
+              </button>
+            </div>
+            <div id="verify-status" class="muted"></div>
+            <div id="verify-box" class="verify-box hidden"></div>
+          </div>
+
+          <div class="card form-stack step-card">
+            <div class="step-head"><span class="step-num">3</span><h3>Apply Verified Update</h3></div>
+            <p class="muted">Unlocked only after backup download confirmation and passing verification checks.</p>
+            <div class="form-row">
+              <button id="btn-update-apply" type="button" class="btn btn-primary" disabled>
+                <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-shield-check-fill"></use></svg> Apply Update Now
+              </button>
+              <span id="apply-status" class="muted"></span>
+            </div>
+          </div>
+
+          <details class="card">
+            <summary style="cursor:pointer;font-weight:700;display:flex;align-items:center;gap:7px">
+              <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-arrow-counter-clockwise-fill"></use></svg> Restore from Backup
+            </summary>
+            <div class="form-stack" style="margin-top:10px">
+              <p class="muted">Upload a saved <code>piso-backup-*.tar.gz</code> file. SQLite integrity is verified before replacing data.</p>
+              <div class="form-row">
+                <input id="restore-file" type="file" accept=".tar.gz,.tgz,application/gzip">
+                <button id="btn-backup-restore" type="button" class="btn btn-danger">Restore Backup</button>
+              </div>
+              <span id="restore-status" class="muted"></span>
+            </div>
+          </details>
+        </section>
+
+        <section id="tab-terminal" class="tab hidden">
+          <div class="row-between">
+            <div class="form-row">
+              <span id="term-status" class="pill pill-offline">Disconnected</span>
+              <button id="btn-term-reconnect" type="button" class="btn btn-sm">
+                <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-arrows-clockwise-fill"></use></svg> Reconnect
+              </button>
+              <button id="btn-term-clear" type="button" class="btn btn-sm">Clear</button>
+            </div>
+            <div id="term-quick-cmds" class="quick-chips">
+              <button type="button" class="btn btn-sm" data-cmd="journalctl -u pisod -n 40 --no-pager&#10;">pisod logs</button>
+              <button type="button" class="btn btn-sm" data-cmd="nft list table inet piso&#10;">nftables</button>
+              <button type="button" class="btn btn-sm" data-cmd="tc -s qdisc show&#10;">CAKE / TC</button>
+              <button type="button" class="btn btn-sm" data-cmd="ip -br a&#10;">VLANs &amp; IP</button>
+              <button type="button" class="btn btn-sm" data-cmd="ip neigh show&#10;">ARP</button>
+            </div>
+          </div>
+          <div id="terminal-wrap" class="card terminal-card">
+            <div id="terminal-box" class="terminal-box"></div>
+          </div>
+        </section>
+      </main>
+    </div>
   </div>
 
+  <!-- Custom Modal, Floating Row Menu & Toast Stack -->
+  <div id="row-menu" class="dropdown-menu hidden" role="menu"></div>
+  <div id="modal-backdrop" class="modal-backdrop hidden"></div>
+  <div id="toast-stack" class="toast-stack"></div>
+
+  <script src="/admin/vendor/xterm.js"></script>
+  <script src="/admin/vendor/addon-fit.js"></script>
   <script src="/admin/admin.js"></script>
 </body>
 </html>

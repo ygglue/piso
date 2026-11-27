@@ -39,6 +39,15 @@ type QoSConfig struct {
 	CustomTCPPorts      string   `yaml:"custom_tcp_ports" json:"custom_tcp_ports"`
 }
 
+type UpdateConfig struct {
+	PublicKeyPath     string `yaml:"public_key_path" json:"public_key_path"`
+	BinaryPath        string `yaml:"binary_path" json:"binary_path"`
+	BackupDir         string `yaml:"backup_dir" json:"backup_dir"`
+	StagingDir        string `yaml:"staging_dir" json:"staging_dir"`
+	PendingMarkerPath string `yaml:"pending_marker_path" json:"pending_marker_path"`
+	MaxUploadMB       int    `yaml:"max_upload_mb" json:"max_upload_mb"`
+}
+
 type Config struct {
 	ListenAddr        string        `yaml:"listen_addr" json:"listen_addr"`
 	DBPath            string        `yaml:"db_path" json:"db_path"`
@@ -47,6 +56,7 @@ type Config struct {
 	Network           NetworkConfig `yaml:"network" json:"network"`
 	Session           SessionConfig `yaml:"session" json:"session"`
 	QoS               QoSConfig     `yaml:"qos" json:"qos"`
+	Update            UpdateConfig  `yaml:"update" json:"update"`
 }
 
 // DefaultConfig returns production defaults matching the user's PLDT VLAN router layout.
@@ -82,12 +92,25 @@ func DefaultConfig(dev bool) *Config {
 			MSSClamping:         true,
 			GamePresets:         []string{"mlbb", "codm", "wildrift", "pubgm"},
 		},
+		Update: UpdateConfig{
+			PublicKeyPath:     "/etc/piso/update-pub.key",
+			BinaryPath:        "/usr/local/bin/pisod",
+			BackupDir:         "/var/lib/piso/backups",
+			StagingDir:        "/var/lib/piso/updates",
+			PendingMarkerPath: "/var/lib/piso/update-pending.json",
+			MaxUploadMB:       64,
+		},
 	}
 	if dev {
 		cfg.ListenAddr = "127.0.0.1:8080"
 		cfg.DBPath = "./data/piso.db"
 		cfg.PortalOverrideDir = "./data/portal"
 		cfg.Network.DnsmasqLeasesPath = "./data/dnsmasq.leases"
+		cfg.Update.PublicKeyPath = "./data/update-pub.key"
+		cfg.Update.BinaryPath = "./data/dev-pisod-target"
+		cfg.Update.BackupDir = "./data/backups"
+		cfg.Update.StagingDir = "./data/updates"
+		cfg.Update.PendingMarkerPath = "./data/update-pending.json"
 	}
 	return cfg
 }
@@ -125,6 +148,9 @@ func Load(path string, dev bool) (*Config, error) {
 	}
 	if cfg.QoS.BulkThresholdMB <= 0 {
 		cfg.QoS.BulkThresholdMB = 10
+	}
+	if cfg.Update.MaxUploadMB <= 0 {
+		cfg.Update.MaxUploadMB = 64
 	}
 	return cfg, nil
 }

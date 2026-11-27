@@ -17,9 +17,12 @@ echo "==> Preparing live-build workspace..."
 rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR"
 cp -a "${ROOT_DIR}/installer/live-config/." "${WORK_DIR}/config/"
-mkdir -p "${WORK_DIR}/config/includes.chroot/usr/local/bin"
+mkdir -p "${WORK_DIR}/config/includes.chroot/usr/local/bin" "${WORK_DIR}/config/includes.chroot/etc/piso"
 cp "${OUT_DIR}/pisod-linux-amd64" "${WORK_DIR}/config/includes.chroot/usr/local/bin/pisod"
 chmod +x "${WORK_DIR}/config/includes.chroot/usr/local/bin/pisod"
+if [[ -f "${ROOT_DIR}/update-pub.key" ]]; then
+  cp "${ROOT_DIR}/update-pub.key" "${WORK_DIR}/config/includes.chroot/etc/piso/update-pub.key"
+fi
 
 cd "$WORK_DIR"
 

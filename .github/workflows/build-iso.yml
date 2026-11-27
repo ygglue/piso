@@ -22,7 +22,7 @@ jobs:
       - name: Install live-build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y live-build debootstrap xorriso squashfs-tools syslinux-utils isolinux
+          sudo apt-get install -y live-build debootstrap xorriso squashfs-tools syslinux-utils isolinux grub-efi-amd64-bin grub-pc-bin
 
       - name: Build bootable USB ISO
         run: sudo ./installer/build-iso.sh

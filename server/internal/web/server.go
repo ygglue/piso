@@ -28,28 +28,45 @@ import (
 	"piso/server/internal/network"
 	"piso/server/internal/session"
 	"piso/server/internal/subvendo"
+	"piso/server/internal/updater"
+	"piso/server/internal/version"
 )
 
-//go:embed static/portal/* static/admin/*
+//go:embed static/portal static/admin
 var embeddedFS embed.FS
+
+// HasEmbeddedAssets verifies embedded portal & admin UI assets exist (used by --self-test).
+func HasEmbeddedAssets() error {
+	for _, p := range []string{"static/portal/index.html", "static/admin/index.html"} {
+		if _, err := embeddedFS.ReadFile(p); err != nil {
+			return fmt.Errorf("missing embedded asset %s: %w", p, err)
+		}
+	}
+	return nil
+}
 
 var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool { return true },
 }
 
 type Server struct {
-	cfg        *config.Config
-	cfgPath    string
-	store      *db.Store
-	net        network.Controller
-	matcher    *fingerprint.Matcher
-	sess       *session.Manager
-	hub        *subvendo.Hub
-	devMode    bool
-	cookieKey  []byte
-	mux        *http.ServeMux
-	wsMu       sync.RWMutex
-	portalWS   map[int64][]*websocket.Conn
+	cfg            *config.Config
+	cfgPath        string
+	store          *db.Store
+	net            network.Controller
+	matcher        *fingerprint.Matcher
+	sess           *session.Manager
+	hub            *subvendo.Hub
+	upd            *updater.Manager
+	devMode        bool
+	bootID         string
+	triggerRestart func()
+	cookieKey      []byte
+	mux            *http.ServeMux
+	wsMu           sync.RWMutex
+	portalWS       map[int64][]*websocket.Conn
+	reloadMu       sync.Mutex
+	reloadSubs     map[chan struct{}]struct{}
 }
 
 func NewServer(
@@ -60,7 +77,9 @@ func NewServer(
 	matcher *fingerprint.Matcher,
 	sess *session.Manager,
 	hub *subvendo.Hub,
+	upd *updater.Manager,
 	devMode bool,
+	triggerRestart func(),
 ) *Server {
 	secret, err := store.GetSetting("session_hmac_key")
 	if err != nil || secret == "" {
@@ -68,17 +87,21 @@ func NewServer(
 		_ = store.SetSetting("session_hmac_key", secret)
 	}
 	s := &Server{
-		cfg:       cfg,
-		cfgPath:   cfgPath,
-		store:     store,
-		net:       netCtrl,
-		matcher:   matcher,
-		sess:      sess,
-		hub:       hub,
-		devMode:   devMode,
-		cookieKey: []byte(secret),
-		mux:       http.NewServeMux(),
-		portalWS:  make(map[int64][]*websocket.Conn),
+		cfg:            cfg,
+		cfgPath:        cfgPath,
+		store:          store,
+		net:            netCtrl,
+		matcher:        matcher,
+		sess:           sess,
+		hub:            hub,
+		upd:            upd,
+		devMode:        devMode,
+		bootID:         db.RandomHex(8),
+		triggerRestart: triggerRestart,
+		cookieKey:      []byte(secret),
+		mux:            http.NewServeMux(),
+		portalWS:       make(map[int64][]*websocket.Conn),
+		reloadSubs:     make(map[chan struct{}]struct{}),
 	}
 	hub.SetCoinListener(func(userID int64, ev subvendo.CoinEvent) {
 		s.broadcastUserWS(userID, ev)
@@ -115,10 +138,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/subvendo/ws", s.handleSubvendoWS)
 	s.mux.HandleFunc("/api/subvendo/coin", s.handleSubvendoHTTP)
 
-	// Dev simulator endpoints (only active in --dev mode)
+	// Dev simulator & live-reload endpoints (only active in --dev mode)
 	s.mux.HandleFunc("/api/dev/coin", s.handleDevCoin)
 	s.mux.HandleFunc("/api/dev/roam", s.handleDevRoam)
 	s.mux.HandleFunc("/api/dev/mac-online", s.handleDevMACOnline)
+	s.mux.HandleFunc("/api/dev/reload", s.handleDevReload)
+	s.mux.HandleFunc("/api/dev/trigger-reload", s.handleDevTriggerReload)
 
 	// Admin API
 	s.mux.HandleFunc("/api/admin/login", s.handleAdminLogin)
@@ -136,6 +161,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/admin/transactions", s.requireAdmin(s.handleAdminTransactions))
 	s.mux.HandleFunc("/api/admin/settings", s.requireAdmin(s.handleAdminSettings))
 	s.mux.HandleFunc("/api/admin/qos", s.requireAdmin(s.handleAdminQoS))
+	s.mux.HandleFunc("/api/admin/system/status", s.requireAdmin(s.handleAdminSystemStatus))
+	s.mux.HandleFunc("/api/admin/backup/prepare", s.requireAdmin(s.handleAdminBackupPrepare))
+	s.mux.HandleFunc("/api/admin/backup/download/", s.requireAdmin(s.handleAdminBackupDownload))
+	s.mux.HandleFunc("/api/admin/backup/restore", s.requireAdmin(s.handleAdminBackupRestore))
+	s.mux.HandleFunc("/api/admin/update/stage", s.requireAdmin(s.handleAdminUpdateStage))
+	s.mux.HandleFunc("/api/admin/update/apply", s.requireAdmin(s.handleAdminUpdateApply))
+	s.mux.HandleFunc("/api/admin/terminal/ws", s.requireAdmin(s.handleAdminTerminalWS))
 
 	// Static Admin & Portal UI (supports live disk override for portal)
 	s.mux.HandleFunc("/admin", s.handleAdminStatic)
@@ -211,7 +243,18 @@ func (s *Server) handlePortalStatic(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.PortalOverrideDir != "" {
 		overridePath := filepath.Join(s.cfg.PortalOverrideDir, clean)
 		if info, err := os.Stat(overridePath); err == nil && !info.IsDir() {
-			http.ServeFile(w, r, overridePath)
+			if data, err := os.ReadFile(overridePath); err == nil {
+				s.serveAsset(w, clean, data)
+				return
+			}
+		}
+	}
+
+	// In --dev mode, read live from disk so UI edits reload without recompiling
+	if s.devMode {
+		diskPath := filepath.Join("internal/web/static/portal", clean)
+		if data, err := os.ReadFile(diskPath); err == nil {
+			s.serveAsset(w, clean, data)
 			return
 		}
 	}
@@ -224,6 +267,12 @@ func (s *Server) handlePortalStatic(w http.ResponseWriter, r *http.Request) {
 	data, err := fs.ReadFile(sub, clean)
 	if err != nil {
 		// Captive portal catch-all: serve index.html for unknown paths on portal
+		if s.devMode {
+			if d, err2 := os.ReadFile(filepath.Join("internal/web/static/portal", "index.html")); err2 == nil {
+				s.serveAsset(w, "index.html", d)
+				return
+			}
+		}
 		data, err = fs.ReadFile(sub, "index.html")
 		if err != nil {
 			http.NotFound(w, r)
@@ -231,7 +280,7 @@ func (s *Server) handlePortalStatic(w http.ResponseWriter, r *http.Request) {
 		}
 		clean = "index.html"
 	}
-	serveBytesWithMime(w, clean, data)
+	s.serveAsset(w, clean, data)
 }
 
 func (s *Server) handleAdminStatic(w http.ResponseWriter, r *http.Request) {
@@ -245,6 +294,13 @@ func (s *Server) handleAdminStatic(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if s.devMode {
+		diskPath := filepath.Join("internal/web/static/admin", clean)
+		if data, err := os.ReadFile(diskPath); err == nil {
+			s.serveAsset(w, clean, data)
+			return
+		}
+	}
 	sub, err := fs.Sub(embeddedFS, "static/admin")
 	if err != nil {
 		http.NotFound(w, r)
@@ -255,23 +311,93 @@ func (s *Server) handleAdminStatic(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	serveBytesWithMime(w, clean, data)
+	s.serveAsset(w, clean, data)
 }
 
-func serveBytesWithMime(w http.ResponseWriter, name string, data []byte) {
-	switch filepath.Ext(name) {
+const devLiveReloadSnippet = `<script>(function(){var b=null,es=new EventSource('/api/dev/reload');es.addEventListener('boot',function(e){if(b&&b!==e.data)location.reload();b=e.data;});es.addEventListener('reload',function(){location.reload();});})();</script></body>`
+
+func (s *Server) serveAsset(w http.ResponseWriter, name string, data []byte) {
+	ext := filepath.Ext(name)
+	switch ext {
 	case ".html":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if s.devMode {
+			data = []byte(strings.Replace(string(data), "</body>", devLiveReloadSnippet, 1))
+		}
 	case ".css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	case ".js":
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	case ".svg":
 		w.Header().Set("Content-Type", "image/svg+xml")
+		if !s.devMode {
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+		}
 	case ".png":
 		w.Header().Set("Content-Type", "image/png")
 	}
+	if s.devMode {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	_, _ = w.Write(data)
+}
+
+func (s *Server) handleDevReload(w http.ResponseWriter, r *http.Request) {
+	if !s.devMode {
+		http.NotFound(w, r)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	ch := make(chan struct{}, 2)
+	s.reloadMu.Lock()
+	s.reloadSubs[ch] = struct{}{}
+	s.reloadMu.Unlock()
+	defer func() {
+		s.reloadMu.Lock()
+		delete(s.reloadSubs, ch)
+		s.reloadMu.Unlock()
+	}()
+
+	_, _ = fmt.Fprintf(w, "event: boot\ndata: %s\n\n", s.bootID)
+	flusher.Flush()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ch:
+			_, _ = fmt.Fprint(w, "event: reload\ndata: 1\n\n")
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) handleDevTriggerReload(w http.ResponseWriter, r *http.Request) {
+	if !s.devMode {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	s.reloadMu.Lock()
+	for ch := range s.reloadSubs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	s.reloadMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // --- Captive Portal Probes ---
@@ -1204,5 +1330,152 @@ func (s *Server) handleAdminQoS(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "qos": s.cfg.QoS})
 	default:
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+// --- System Backup & Signed Manual Update ---
+
+func (s *Server) handleAdminSystemStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	_, fp, keyErr := s.upd.LoadPublicKey()
+	rollbackLog := ""
+	if b, err := os.ReadFile("/var/lib/piso/update-rollback.log"); err == nil {
+		rollbackLog = strings.TrimSpace(string(b))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":            version.Version,
+		"arch":               updater.CurrentArch(),
+		"pubkey_configured":  keyErr == nil,
+		"pubkey_fingerprint": fp,
+		"dev_mode":           s.devMode,
+		"last_rollback_log":  rollbackLog,
+	})
+}
+
+func (s *Server) handleAdminBackupPrepare(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	meta, err := s.upd.CreateBackup(s.store, s.cfgPath)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"backup_id":    meta.BackupID,
+		"filename":     meta.Filename,
+		"size_bytes":   meta.SizeBytes,
+		"download_url": "/api/admin/backup/download/" + meta.BackupID,
+	})
+}
+
+func (s *Server) handleAdminBackupDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/api/admin/backup/download/")
+	meta, err := s.upd.MarkBackupDownloaded(strings.TrimSpace(id))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", meta.Filename))
+	http.ServeFile(w, r, meta.FilePath)
+}
+
+func (s *Server) handleAdminBackupRestore(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	maxMB := s.cfg.Update.MaxUploadMB
+	if maxMB <= 0 {
+		maxMB = 64
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, int64(maxMB+1)*1024*1024)
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "backup file upload required: "+err.Error())
+		return
+	}
+	defer file.Close()
+
+	var closeFn func() error
+	if !s.devMode {
+		closeFn = s.store.Close
+	}
+	if err := s.upd.RestoreBackup(file, s.store, s.cfgPath, closeFn); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restarting": !s.devMode})
+	if !s.devMode && s.triggerRestart != nil {
+		go func() {
+			time.Sleep(500 * time.Millisecond)
+			s.triggerRestart()
+		}()
+	}
+}
+
+func (s *Server) handleAdminUpdateStage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	maxMB := s.cfg.Update.MaxUploadMB
+	if maxMB <= 0 {
+		maxMB = 64
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, int64(maxMB+1)*1024*1024)
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "update file upload required: "+err.Error())
+		return
+	}
+	defer file.Close()
+
+	staged, err := s.upd.StageAndVerify(file, s.cfgPath, s.store)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, staged)
+}
+
+func (s *Server) handleAdminUpdateApply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		StageID        string `json:"stage_id"`
+		BackupID       string `json:"backup_id"`
+		ConfirmedSaved bool   `json:"confirmed_saved"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if !req.ConfirmedSaved {
+		writeErr(w, http.StatusBadRequest, "please confirm you have saved the backup on your device")
+		return
+	}
+	res, err := s.upd.ApplyStagedUpdate(req.StageID, req.BackupID)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+	if res.Restarting && s.triggerRestart != nil {
+		go func() {
+			time.Sleep(500 * time.Millisecond)
+			s.triggerRestart()
+		}()
 	}
 }

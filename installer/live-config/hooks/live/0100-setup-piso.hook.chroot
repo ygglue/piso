@@ -3,6 +3,7 @@ set -euo pipefail
 
 chmod +x /usr/local/bin/pisod
 chmod +x /usr/local/sbin/piso-tui-installer
+chmod +x /usr/local/sbin/piso-update-guard
 
 # Load 802.1Q VLAN, IFB upload shaping, CAKE SQM, and BBR kernel modules automatically
 cat >> /etc/modules <<EOF

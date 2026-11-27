@@ -213,7 +213,6 @@ delete table inet piso
 table inet piso {
 	set allowed_clients {
 		type ipv4_addr . ether_addr
-		flags interval
 	}
 	set subvendo_ips {
 		type ipv4_addr

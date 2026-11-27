@@ -249,19 +249,25 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(cfg.coin_pin), onCoinPulse, FALLING);
 
   WiFi.mode(WIFI_STA);
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
   WiFi.begin(cfg.wifi_ssid.c_str(), cfg.wifi_pass.c_str());
   Serial.print("Connecting Wi-Fi");
   uint32_t start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
+    if (digitalRead(cfg.setup_btn_pin) == LOW) {
+      startSetupPortal();
+      return;
+    }
     delay(300);
     Serial.print(".");
   }
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("\nWi-Fi failed, opening Setup AP");
-    startSetupPortal();
-    return;
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nConnected IP: " + WiFi.localIP().toString());
+  } else {
+    // Keep trying in background (auto-reconnect) instead of locking into Setup AP on power outage
+    Serial.println("\nWi-Fi not ready yet; will auto-reconnect in background...");
   }
-  Serial.println("\nConnected IP: " + WiFi.localIP().toString());
 
   ws.begin(cfg.server_host.c_str(), cfg.server_port, "/api/subvendo/ws");
   ws.onEvent(onWebSocketEvent);

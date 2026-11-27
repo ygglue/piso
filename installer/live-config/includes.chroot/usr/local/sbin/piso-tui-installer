@@ -152,13 +152,13 @@ EOF
   echo ""
   if [[ "$NET_MODE" == "single_nic_vlan" ]]; then
     if [[ "$WAN_VLAN" == "0" || -z "$WAN_VLAN" ]]; then
-      echo "auto ${WAN_IFACE}"
+      echo "allow-hotplug ${WAN_IFACE}"
       echo "iface ${WAN_IFACE} inet dhcp"
     else
       echo "auto ${WAN_IFACE}"
       echo "iface ${WAN_IFACE} inet manual"
       echo ""
-      echo "auto ${WAN_IFACE}.${WAN_VLAN}"
+      echo "allow-hotplug ${WAN_IFACE}.${WAN_VLAN}"
       echo "iface ${WAN_IFACE}.${WAN_VLAN} inet dhcp"
       echo "    vlan-raw-device ${WAN_IFACE}"
     fi
@@ -176,12 +176,13 @@ EOF
     done
     echo "auto br-lan"
     echo "iface br-lan inet static"
+    echo "    pre-up ip link set ${WAN_IFACE} up || true"
     echo "    address ${LAN_CIDR}"
     echo "    bridge_ports ${BR_PORTS}"
     echo "    bridge_stp off"
     echo "    bridge_fd 0"
   else
-    echo "auto ${WAN_IFACE}"
+    echo "allow-hotplug ${WAN_IFACE}"
     echo "iface ${WAN_IFACE} inet dhcp"
     echo ""
     echo "auto br-lan"
@@ -192,6 +193,13 @@ EOF
     echo "    bridge_fd 0"
   fi
 } > /mnt/etc/network/interfaces
+
+mkdir -p /mnt/etc/dhcp
+cat > /mnt/etc/dhcp/dhclient.conf <<EOF
+option rfc3442-classless-static-routes code 121 = array of unsigned integer 8;
+timeout 15;
+retry 10;
+EOF
 
 cat > /mnt/etc/sysctl.d/99-piso.conf <<EOF
 net.ipv4.ip_forward=1
@@ -211,15 +219,22 @@ net.ipv4.neigh.default.gc_thresh2=2048
 net.ipv4.neigh.default.gc_thresh3=4096
 EOF
 
-# Compute DHCP range from LAN_IP first 3 octets (works nicely for /22 or /24)
+# Compute DHCP range (/22 full pool or /24 fallback)
 PREFIX="${LAN_IP%.*}"
+if [[ "$LAN_CIDR" == */22 ]]; then
+  BASE2="${LAN_IP%.*.*}"
+  DHCP_LINE="dhcp-range=${BASE2}.0.20,${BASE2}.3.250,255.255.252.0,12h"
+else
+  DHCP_LINE="dhcp-range=${PREFIX}.20,${PREFIX}.250,255.255.255.0,12h"
+fi
 cat > /mnt/etc/dnsmasq.d/piso.conf <<EOF
 interface=br-lan
 bind-interfaces
-dhcp-range=${PREFIX}.20,${PREFIX}.250,12h
+${DHCP_LINE}
 dhcp-option=option:router,${LAN_IP}
 dhcp-option=option:dns-server,${LAN_IP}
 dhcp-option=114,http://${LAN_IP}/capport
+address=/piso.local/${LAN_IP}
 cache-size=10000
 min-cache-ttl=300
 neg-ttl=60
@@ -275,6 +290,7 @@ mount --bind /proc /mnt/proc
 mount --bind /sys /mnt/sys
 
 chroot /mnt /usr/local/bin/pisod --config /etc/piso/config.yaml --set-admin-password "$ADMIN_PW"
+echo "root:${ADMIN_PW}" | chroot /mnt chpasswd
 
 echo "==> Installing bootloader (BIOS + UEFI)..."
 chroot /mnt systemctl disable piso-installer.service || true
@@ -286,6 +302,6 @@ chroot /mnt update-grub
 umount /mnt/sys /mnt/proc /mnt/dev /mnt/boot/efi /mnt
 
 whiptail --title "Installation Complete" --msgbox \
-  "Piso WiFi has been installed!\n\nPlease UNPLUG the USB drive now, then press OK to reboot.\n\nAdmin URL: http://${LAN_IP}/admin" 12 62
+  "Piso WiFi has been installed!\n\nPlease UNPLUG the USB drive now, then press OK to reboot.\n\nAdmin URL : http://${LAN_IP}/admin\nSSH / Root: root (same password you just set)" 13 64
 
 reboot
