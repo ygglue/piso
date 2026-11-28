@@ -5,18 +5,34 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>Piso WiFi</title>
   <link rel="stylesheet" href="/portal.css">
+  <style id="portal-custom-css"></style>
 </head>
 <body>
   <main class="container">
     <header class="header">
-      <h1 id="portal-title">Piso WiFi</h1>
+      <div class="header-brand">
+        <h1 id="portal-title">Piso WiFi</h1>
+        <p id="portal-subtitle" class="subtitle hidden"></p>
+      </div>
       <span id="status-badge" class="badge badge-idle">Connecting...</span>
     </header>
 
-    <div id="announcement" class="announcement hidden"></div>
+    <div id="announcement" class="announcement hidden" role="status">
+      <div class="announcement-head">
+        <svg class="announcement-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11v2a1 1 0 0 0 1 1h2l5 4V6L6 10H4a1 1 0 0 0-1 1z"></path><path d="M16 9a5 5 0 0 1 0 6"></path><path d="M19.5 6.5a9 9 0 0 1 0 11"></path></svg>
+        <span>Announcement!</span>
+      </div>
+      <div id="announcement-body" class="announcement-body"></div>
+    </div>
 
     <section class="card timer-card">
-      <div class="label">Remaining Time</div>
+      <div class="timer-top">
+        <span class="label">Remaining Time</span>
+        <span id="internet-indicator" class="net-pill net-checking" title="Internet status">
+          <span class="net-dot"></span>
+          <span id="internet-label">Checking...</span>
+        </span>
+      </div>
       <div id="timer-display" class="timer">00:00:00</div>
       <div id="device-meta" class="meta">Detecting device...</div>
     </section>
@@ -27,7 +43,7 @@
         <select id="vendo-select"></select>
       </div>
 
-      <button id="btn-insert-coin" class="btn btn-primary">Insert Coin</button>
+      <button id="btn-insert-coin" class="btn btn-primary btn-shimmer">Insert Coin</button>
 
       <div id="coin-modal" class="coin-panel hidden">
         <div class="coin-pulse">Slot Active — Drop Coins Now</div>
@@ -45,15 +61,37 @@
 
       <form id="voucher-form" class="voucher-row">
         <input id="voucher-input" type="text" placeholder="Enter voucher code" autocomplete="off">
-        <button type="submit" class="btn btn-secondary">Redeem</button>
+        <button id="btn-voucher-redeem" type="submit" class="btn btn-primary">Redeem</button>
       </form>
       <div id="toast" class="toast hidden"></div>
     </section>
 
-    <section class="card rates-card">
+    <section id="user-info-card" class="card user-info-card">
+      <div class="card-head">
+        <h2>User Info</h2>
+        <button id="btn-copy-user-info" type="button" class="btn-copy" aria-label="Copy user info">
+          <svg class="copy-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+          <span class="copy-label">Copy</span>
+        </button>
+      </div>
+      <div class="info-list">
+        <div class="info-row">
+          <span class="info-key">User ID</span>
+          <span id="user-info-id" class="info-val">—</span>
+        </div>
+        <div class="info-row">
+          <span class="info-key">MAC Address</span>
+          <span id="user-info-mac" class="info-val">—</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="rates-card" class="card rates-card">
       <h2>Rates</h2>
       <div id="rates-list" class="rates-grid"></div>
     </section>
+
+    <footer id="portal-footer" class="portal-footer hidden"></footer>
 
     <details id="dev-panel" class="card dev-panel hidden">
       <summary>Dev Simulator (Mock Network)</summary>

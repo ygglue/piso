@@ -131,12 +131,16 @@
     badge.className = "badge badge-" + (u.status || "idle");
     badge.textContent = u.is_vip ? "VIP" : (u.status || "idle");
 
-    $("device-meta").textContent = `${u.display_name || "Device"} • ${u.current_mac || ""}`;
+    $("device-meta").textContent = (u.display_name || u.device_model || "Connected Device") + (u.current_ip ? ` • ${u.current_ip}` : "");
+    const idEl = $("user-info-id");
+    if (idEl) idEl.textContent = u.public_id || (u.id ? String(u.id) : "—");
+    const macEl = $("user-info-mac");
+    if (macEl) macEl.textContent = (u.current_mac || "—").toUpperCase();
 
     const allowPause = state.settings.allow_pause !== false;
     $("btn-pause").classList.toggle("hidden", !(allowPause && u.status === "active" && u.remaining_seconds > 0 && !u.is_vip));
     $("btn-resume").classList.toggle("hidden", !(u.status === "paused" && u.remaining_seconds > 0));
-    $("btn-insert-coin").disabled = u.status === "banned";
+    syncInternetControls();
   }
 
   function renderRates() {
@@ -189,7 +193,203 @@
     };
   }
 
+  const isPreview = new URLSearchParams(location.search).get("preview") === "1";
+
+  const FONT_STACKS = {
+    system: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+    modern: '"Plus Jakarta Sans", "Inter", "Segoe UI", Roboto, sans-serif',
+    mono: '"SFMono-Regular", ui-monospace, "JetBrains Mono", Menlo, monospace',
+    classic: 'Georgia, "Times New Roman", serif'
+  };
+
+  function contrastColor(hex) {
+    if (!/^#[0-9a-f]{6}$/i.test(hex || "")) return "#ffffff";
+    const r = parseInt(hex.slice(1, 3), 16);
+    const g = parseInt(hex.slice(3, 5), 16);
+    const b = parseInt(hex.slice(5, 7), 16);
+    const yiq = (r * 299 + g * 587 + b * 114) / 1000;
+    return yiq >= 165 ? "#0f172a" : "#ffffff";
+  }
+
+  function applyPortalConfig(pc) {
+    if (!pc) return;
+    const root = document.documentElement.style;
+    if (pc.bg_color) root.setProperty("--bg", pc.bg_color);
+    if (pc.surface_color) root.setProperty("--surface", pc.surface_color);
+    if (pc.border_color) root.setProperty("--border", pc.border_color);
+    if (pc.text_color) root.setProperty("--text", pc.text_color);
+    if (pc.muted_color) root.setProperty("--muted", pc.muted_color);
+    if (pc.accent_color) {
+      root.setProperty("--primary", pc.accent_color);
+      root.setProperty("--primary-fg", contrastColor(pc.accent_color));
+    }
+    if (typeof pc.radius_px === "number") {
+      root.setProperty("--radius", Math.max(0, Math.min(28, pc.radius_px)) + "px");
+    }
+    root.setProperty("--font-family", FONT_STACKS[pc.font_style] || FONT_STACKS.system);
+
+    const title = pc.title || "Piso WiFi";
+    $("portal-title").textContent = title;
+    document.title = title;
+
+    const subEl = $("portal-subtitle");
+    if (subEl) {
+      const sub = (pc.subtitle || "").trim();
+      subEl.textContent = sub;
+      subEl.classList.toggle("hidden", !sub);
+    }
+
+    const annEl = $("announcement");
+    const annBody = $("announcement-body");
+    const ann = (pc.announcement || "").trim();
+    if (annBody) annBody.textContent = ann;
+    else annEl.textContent = ann;
+    annEl.className = "announcement";
+    if (pc.announcement_tone) annEl.classList.add("tone-" + pc.announcement_tone);
+    if (!ann) annEl.classList.add("hidden");
+
+    $("btn-insert-coin").textContent = (pc.insert_coin_label || "").trim() || "Insert Coin";
+    const infoCard = $("user-info-card");
+    if (infoCard) infoCard.classList.toggle("hidden", pc.show_user_info === false);
+    $("rates-card").classList.toggle("hidden", pc.show_rates === false);
+    $("voucher-form").classList.toggle("hidden", pc.show_voucher_input === false);
+
+    const footerEl = $("portal-footer");
+    if (footerEl) {
+      const ft = (pc.footer_text || "").trim();
+      footerEl.textContent = ft;
+      footerEl.classList.toggle("hidden", !ft);
+    }
+
+    const styleEl = $("portal-custom-css");
+    if (styleEl) styleEl.textContent = pc.custom_css || "";
+
+    state.settings = Object.assign({}, state.settings || {}, {
+      portal_title: title,
+      portal_announcement: ann,
+      allow_pause: pc.allow_pause !== false
+    });
+    if (state.user) renderUser();
+  }
+
+  let internetPollTimer = null;
+
+  function isInternetDown() {
+    return Boolean(state.internet && !state.internet.checking && state.internet.online === false);
+  }
+
+  function syncInternetControls() {
+    const down = isInternetDown();
+    const banned = Boolean(state.user && state.user.status === "banned");
+
+    const coinBtn = $("btn-insert-coin");
+    if (coinBtn) {
+      coinBtn.disabled = banned || down;
+      coinBtn.title = down ? "Unavailable while internet is down" : "";
+    }
+
+    const redeemBtn = $("btn-voucher-redeem");
+    const voucherInput = $("voucher-input");
+    if (redeemBtn) {
+      redeemBtn.disabled = down;
+      redeemBtn.title = down ? "Unavailable while internet is down" : "";
+    }
+    if (voucherInput) {
+      voucherInput.disabled = down;
+      voucherInput.placeholder = down ? "Unavailable while internet is down" : "Enter voucher code";
+    }
+
+    const resumeBtn = $("btn-resume");
+    if (resumeBtn) {
+      resumeBtn.disabled = down;
+      resumeBtn.title = down ? "Unavailable while internet is down" : "";
+    }
+
+    const modal = $("coin-modal");
+    if (down && !isPreview && modal && !modal.classList.contains("hidden")) {
+      closeCoinPanel();
+      showToast("Internet is down — coin deposit disabled");
+    }
+  }
+
+  function renderInternetStatus(net) {
+    state.internet = net || null;
+    const pill = $("internet-indicator");
+    const label = $("internet-label");
+    if (pill && label) {
+      if (!net || net.checking) {
+        pill.className = "net-pill net-checking";
+        label.textContent = "Checking...";
+        pill.title = "Checking internet connectivity";
+      } else if (net.online) {
+        pill.className = "net-pill net-up";
+        label.textContent = "Internet Up";
+        pill.title = net.latency_ms ? `Internet online (${net.latency_ms} ms)` : "Internet online";
+      } else {
+        pill.className = "net-pill net-down";
+        label.textContent = "Internet Down";
+        pill.title = "Upstream WAN connectivity unreachable";
+      }
+    }
+    syncInternetControls();
+  }
+
+  async function pollInternetStatus() {
+    if (isPreview) return;
+    const wasDown = isInternetDown();
+    try {
+      const res = await fetch("/api/portal/internet");
+      if (res.ok) {
+        const next = await res.json();
+        renderInternetStatus(next);
+        if (wasDown && next.online && state.user && state.user.status === "paused" && state.user.auto_paused_outage) {
+          await identify();
+        }
+      }
+    } catch {
+      renderInternetStatus({ online: false, checking: false });
+    }
+  }
+
   async function identify() {
+    if (isPreview) {
+      state = {
+        user: {
+          id: 1042,
+          public_id: "k7m2p9",
+          display_name: "Mobile Preview",
+          status: "active",
+          remaining_seconds: 5420,
+          current_mac: "AA:BB:CC:DD:EE:01",
+          current_ip: "10.0.0.42",
+          device_model: "Mobile Preview",
+          total_paid_php: 15,
+          is_vip: false
+        },
+        rates: [
+          { amount_php: 1, duration_seconds: 600, label: "10 mins" },
+          { amount_php: 5, duration_seconds: 3600, label: "1 hr" },
+          { amount_php: 10, duration_seconds: 9000, label: "2.5 hrs" },
+          { amount_php: 20, duration_seconds: 21600, label: "6 hrs" }
+        ],
+        subvendos: [],
+        dev_mode: false,
+        settings: { allow_pause: true }
+      };
+      try {
+        const res = await fetch("/api/portal/config");
+        if (res.ok) applyPortalConfig(await res.json());
+      } catch {}
+      renderInternetStatus({ online: true, latency_ms: 18 });
+      renderUser();
+      renderRates();
+      renderVendos();
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: "piso-portal-preview-ready" }, "*");
+      }
+      return;
+    }
+
     let tokLocal = localStorage.getItem("piso_uid") || "";
     if (!tokLocal) tokLocal = await idbGet("piso_uid");
     const fp = await computeFingerprint();
@@ -213,27 +413,86 @@
       localStorage.setItem("piso_uid", state.user.device_token);
       idbSet("piso_uid", state.user.device_token);
     }
-    if (state.settings.portal_title) {
-      $("portal-title").textContent = state.settings.portal_title;
-      document.title = state.settings.portal_title;
-    }
-    if (state.settings.portal_announcement) {
-      $("announcement").textContent = state.settings.portal_announcement;
-      $("announcement").classList.remove("hidden");
-    }
+    applyPortalConfig((state.settings && state.settings.portal) || {
+      title: state.settings.portal_title,
+      announcement: state.settings.portal_announcement,
+      allow_pause: state.settings.allow_pause
+    });
     $("dev-panel").classList.toggle("hidden", !state.dev_mode);
+    renderInternetStatus(state.internet);
+    clearInterval(internetPollTimer);
+    internetPollTimer = setInterval(pollInternetStatus, 15000);
     renderUser();
     renderRates();
     renderVendos();
     connectWS(state.user.device_token);
-    if (state.match_tier === "token" || state.match_tier === "fingerprint") {
+    if (state.auto_resumed) {
+      showToast("Internet restored — session resumed!");
+    } else if (state.match_tier === "token" || state.match_tier === "fingerprint") {
       showToast(`Session synced (${state.match_tier})`);
     }
+  }
+
+  window.addEventListener("message", (ev) => {
+    if (!isPreview || !ev.data || ev.data.type !== "piso-portal-preview") return;
+    applyPortalConfig(ev.data.config);
+  });
+
+  async function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {}
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  let copyResetTimer = null;
+  const copyBtn = $("btn-copy-user-info");
+  if (copyBtn) {
+    copyBtn.addEventListener("click", async () => {
+      const uid = ($("user-info-id")?.textContent || "").trim();
+      const mac = ($("user-info-mac")?.textContent || "").trim();
+      const lines = [];
+      if (uid && uid !== "—") lines.push("User ID: " + uid);
+      if (mac && mac !== "—") lines.push("MAC: " + mac);
+      if (lines.length === 0) return;
+
+      const ok = await copyText(lines.join("\n"));
+      if (!ok) {
+        showToast("Copy unavailable");
+        return;
+      }
+      const lbl = copyBtn.querySelector(".copy-label");
+      copyBtn.classList.add("copied");
+      if (lbl) lbl.textContent = "Copied";
+      clearTimeout(copyResetTimer);
+      copyResetTimer = setTimeout(() => {
+        copyBtn.classList.remove("copied");
+        if (lbl) lbl.textContent = "Copy";
+      }, 1000);
+    });
   }
 
   $("vendo-select").addEventListener("change", (e) => { activeVendo = e.target.value; });
 
   $("btn-insert-coin").addEventListener("click", async () => {
+    if (isPreview) { showToast("Preview mode — live coins disabled"); return; }
+    if (isInternetDown()) { showToast("Internet is currently down"); return; }
     const res = await fetch("/api/portal/coin/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -271,19 +530,28 @@
   $("btn-coin-done").addEventListener("click", closeCoinPanel);
 
   $("btn-pause").addEventListener("click", async () => {
+    if (isPreview) { showToast("Preview mode — pause disabled"); return; }
     const res = await fetch("/api/portal/pause", { method: "POST" });
     const data = await res.json();
     if (data.user) { state.user = data.user; renderUser(); }
   });
 
   $("btn-resume").addEventListener("click", async () => {
+    if (isPreview) { showToast("Preview mode — resume disabled"); return; }
+    if (isInternetDown()) { showToast("Internet is currently down"); return; }
     const res = await fetch("/api/portal/resume", { method: "POST" });
     const data = await res.json();
+    if (!res.ok) {
+      showToast(data.error || "Unable to resume");
+      return;
+    }
     if (data.user) { state.user = data.user; renderUser(); }
   });
 
   $("voucher-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (isPreview) { showToast("Preview mode — voucher disabled"); return; }
+    if (isInternetDown()) { showToast("Internet is currently down"); return; }
     const code = $("voucher-input").value.trim();
     if (!code) return;
     const res = await fetch("/api/portal/voucher", {

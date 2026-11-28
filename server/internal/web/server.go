@@ -60,6 +60,9 @@ type Server struct {
 	upd            *updater.Manager
 	devMode        bool
 	bootID         string
+	startedAt      time.Time
+	sysStats       *sysStatsCollector
+	netMon         *internetMonitor
 	triggerRestart func()
 	cookieKey      []byte
 	mux            *http.ServeMux
@@ -97,12 +100,22 @@ func NewServer(
 		upd:            upd,
 		devMode:        devMode,
 		bootID:         db.RandomHex(8),
+		startedAt:      time.Now(),
+		sysStats:       newSysStatsCollector(filepath.Dir(cfg.DBPath)),
+		netMon:         newInternetMonitor(nil),
 		triggerRestart: triggerRestart,
 		cookieKey:      []byte(secret),
 		mux:            http.NewServeMux(),
 		portalWS:       make(map[int64][]*websocket.Conn),
 		reloadSubs:     make(map[chan struct{}]struct{}),
 	}
+	s.sysStats.Start(s.startedAt)
+	s.netMon.SetOnChange(func(prev, next InternetStatus) {
+		if !next.Checking && !next.Online && s.sess != nil {
+			s.sess.PauseAllActiveForOutage()
+		}
+	})
+	s.netMon.Start()
 	hub.SetCoinListener(func(userID int64, ev subvendo.CoinEvent) {
 		s.broadcastUserWS(userID, ev)
 	})
@@ -128,6 +141,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/id.js", s.handleETagID)
 	s.mux.HandleFunc("/api/portal/identify", s.handleIdentify)
 	s.mux.HandleFunc("/api/portal/ws", s.handlePortalWS)
+	s.mux.HandleFunc("/api/portal/config", s.handlePortalConfig)
+	s.mux.HandleFunc("/api/portal/internet", s.handlePortalInternet)
 	s.mux.HandleFunc("/api/portal/coin/start", s.handleCoinStart)
 	s.mux.HandleFunc("/api/portal/coin/stop", s.handleCoinStop)
 	s.mux.HandleFunc("/api/portal/pause", s.handlePause)
@@ -156,10 +171,18 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/admin/rates/", s.requireAdmin(s.handleAdminRateDelete))
 	s.mux.HandleFunc("/api/admin/vouchers", s.requireAdmin(s.handleAdminVouchers))
 	s.mux.HandleFunc("/api/admin/vouchers/", s.requireAdmin(s.handleAdminVoucherDelete))
+	s.mux.HandleFunc("/api/admin/voucher-batches", s.requireAdmin(s.handleAdminVoucherBatches))
+	s.mux.HandleFunc("/api/admin/voucher-batches/", s.requireAdmin(s.handleAdminVoucherBatchItem))
+	s.mux.HandleFunc("/api/admin/partners", s.requireAdmin(s.handleAdminPartners))
+	s.mux.HandleFunc("/api/admin/partners/", s.requireAdmin(s.handleAdminPartnerDelete))
 	s.mux.HandleFunc("/api/admin/subvendos", s.requireAdmin(s.handleAdminSubvendos))
 	s.mux.HandleFunc("/api/admin/subvendos/", s.requireAdmin(s.handleAdminSubvendoDelete))
+	s.mux.HandleFunc("/api/admin/user-logs", s.requireAdmin(s.handleAdminUserLogs))
+	s.mux.HandleFunc("/api/admin/sales/cards", s.requireAdmin(s.handleAdminSalesCards))
+	s.mux.HandleFunc("/api/admin/sales/daily", s.requireAdmin(s.handleAdminDailySales))
 	s.mux.HandleFunc("/api/admin/transactions", s.requireAdmin(s.handleAdminTransactions))
 	s.mux.HandleFunc("/api/admin/settings", s.requireAdmin(s.handleAdminSettings))
+	s.mux.HandleFunc("/api/admin/portal-config", s.requireAdmin(s.handleAdminPortalConfig))
 	s.mux.HandleFunc("/api/admin/qos", s.requireAdmin(s.handleAdminQoS))
 	s.mux.HandleFunc("/api/admin/system/status", s.requireAdmin(s.handleAdminSystemStatus))
 	s.mux.HandleFunc("/api/admin/backup/prepare", s.requireAdmin(s.handleAdminBackupPrepare))
@@ -519,6 +542,16 @@ func (s *Server) handleIdentify(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	_ = s.store.RecordLoginIfNotRecent(res.User.ID, ip, mac, fmt.Sprintf("Connected (%s)", res.MatchTier), 5*time.Minute)
+
+	netSt := s.internetStatus()
+	autoResumed := false
+	if !netSt.Checking && netSt.Online && res.User.Status == "paused" && res.User.AutoPausedOutage && res.User.RemainingSeconds > 0 {
+		if resumed, didResume, rerr := s.sess.ResumeFromOutage(res.User.ID); rerr == nil && didResume && resumed != nil {
+			res.User = resumed
+			autoResumed = true
+		}
+	}
 
 	http.SetCookie(w, &http.Cookie{
 		Name:     "piso_uid",
@@ -542,20 +575,21 @@ func (s *Server) handleIdentify(w http.ResponseWriter, r *http.Request) {
 			"online":   s.hub.IsOnline(sv.Code),
 		})
 	}
-	title, _ := s.store.GetSetting("portal_title")
-	announcement, _ := s.store.GetSetting("portal_announcement")
-	allowPause, _ := s.store.GetSetting("allow_pause")
+	portalCfg := s.getPortalConfig()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"user":       res.User,
-		"match_tier": res.MatchTier,
-		"rates":      rates,
-		"subvendos":  publicVendos,
-		"dev_mode":   s.devMode,
+		"user":         res.User,
+		"match_tier":   res.MatchTier,
+		"rates":        rates,
+		"subvendos":    publicVendos,
+		"dev_mode":     s.devMode,
+		"internet":     netSt,
+		"auto_resumed": autoResumed,
 		"settings": map[string]any{
-			"portal_title":        title,
-			"portal_announcement": announcement,
-			"allow_pause":         allowPause != "false",
+			"portal_title":        portalCfg.Title,
+			"portal_announcement": portalCfg.Announcement,
+			"allow_pause":         portalCfg.AllowPause,
+			"portal":              portalCfg,
 		},
 	})
 }
@@ -622,6 +656,10 @@ func (s *Server) handlePortalWS(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCoinStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.isInternetDown() {
+		writeErr(w, http.StatusServiceUnavailable, "internet is currently down")
 		return
 	}
 	u, _, _ := s.resolveClientUser(r)
@@ -692,6 +730,10 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	if s.isInternetDown() {
+		writeErr(w, http.StatusServiceUnavailable, "internet is currently down")
+		return
+	}
 	u, _, _ := s.resolveClientUser(r)
 	if u == nil {
 		writeErr(w, http.StatusUnauthorized, "unidentified device")
@@ -708,6 +750,10 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRedeemVoucher(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.isInternetDown() {
+		writeErr(w, http.StatusServiceUnavailable, "internet is currently down")
 		return
 	}
 	u, _, _ := s.resolveClientUser(r)
@@ -963,6 +1009,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		"stats":        stats,
 		"network":      s.cfg.Network,
 		"online_codes": s.hub.OnlineCodes(),
+		"system":       s.sysStats.Collect(s.startedAt),
 	})
 }
 
@@ -992,6 +1039,12 @@ func (s *Server) handleAdminMergeUsers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	_ = s.store.RecordUserLog(&db.UserLog{
+		UserID:    req.TargetUserID,
+		EventType: "merge",
+		Source:    "admin",
+		Detail:    fmt.Sprintf("Merged profile #%d", req.SourceUserID),
+	})
 	s.sess.SyncUserFirewall(req.TargetUserID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -1061,7 +1114,7 @@ func (s *Server) handleAdminUserAction(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"user": u})
 
 	case action == "pause" && r.Method == http.MethodPost:
-		u, err := s.sess.Pause(uid)
+		u, err := s.sess.PauseBy(uid, "admin")
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -1069,7 +1122,7 @@ func (s *Server) handleAdminUserAction(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"user": u})
 
 	case action == "resume" && r.Method == http.MethodPost:
-		u, err := s.sess.Resume(uid)
+		u, err := s.sess.ResumeBy(uid, "admin")
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -1148,23 +1201,24 @@ func (s *Server) handleAdminVouchers(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Count           int    `json:"count"`
 			DurationSeconds int    `json:"duration_seconds"`
+			AmountPHP       int    `json:"amount_php"`
+			PartnerID       *int64 `json:"partner_id"`
 			UpKbps          int    `json:"up_kbps"`
 			DownKbps        int    `json:"down_kbps"`
+			CodeLength      int    `json:"code_length"`
 			Prefix          string `json:"prefix"`
 		}
 		if err := decodeJSON(r, &req); err != nil || req.DurationSeconds <= 0 {
 			writeErr(w, http.StatusBadRequest, "duration_seconds required")
 			return
 		}
-		if req.Prefix == "" {
-			req.Prefix = "PISO-"
-		}
-		list, err := s.store.CreateVouchers(req.Count, req.DurationSeconds, req.UpKbps, req.DownKbps, req.Prefix)
+		req.Prefix = strings.TrimSpace(req.Prefix)
+		batch, list, err := s.store.CreateVoucherBatch(req.Count, req.DurationSeconds, req.AmountPHP, req.UpKbps, req.DownKbps, req.CodeLength, req.Prefix, req.PartnerID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"vouchers": list})
+		writeJSON(w, http.StatusOK, map[string]any{"batch": batch, "vouchers": list})
 	default:
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
@@ -1182,6 +1236,49 @@ func (s *Server) handleAdminVoucherDelete(w http.ResponseWriter, r *http.Request
 	}
 	_ = s.store.DeleteVoucher(id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAdminVoucherBatches(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	list, err := s.store.ListVoucherBatches(r.URL.Query().Get("partner"))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"batches": list})
+}
+
+func (s *Server) handleAdminVoucherBatchItem(w http.ResponseWriter, r *http.Request) {
+	idStr := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/admin/voucher-batches/"), "/")
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil || id < 0 {
+		writeErr(w, http.StatusBadRequest, "invalid batch id")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		batch, vouchers, err := s.store.GetVoucherBatch(id)
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "batch not found")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"batch": batch, "vouchers": vouchers})
+	case http.MethodDelete:
+		if err := s.store.DeleteVoucherBatch(id); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
 }
 
 func (s *Server) handleAdminSubvendos(w http.ResponseWriter, r *http.Request) {
@@ -1226,8 +1323,213 @@ func (s *Server) handleAdminSubvendoDelete(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) handleAdminPartners(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		list, err := s.store.ListPartners()
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"partners": list})
+	case http.MethodPost:
+		var p db.Partner
+		if err := decodeJSON(r, &p); err != nil || strings.TrimSpace(p.Name) == "" {
+			writeErr(w, http.StatusBadRequest, "partner name required")
+			return
+		}
+		if err := s.store.UpsertPartner(&p); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"partner": p})
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *Server) handleAdminPartnerDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/api/admin/partners/"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	if err := s.store.DeletePartner(id); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAdminUserLogs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	uid, _ := strconv.ParseInt(q.Get("user_id"), 10, 64)
+	days, _ := strconv.Atoi(q.Get("days"))
+
+	perPage, _ := strconv.Atoi(q.Get("per_page"))
+	if perPage <= 0 {
+		perPage, _ = strconv.Atoi(q.Get("limit"))
+	}
+	if perPage <= 0 {
+		perPage = 25
+	} else if perPage > 200 {
+		perPage = 200
+	}
+
+	page, _ := strconv.Atoi(q.Get("page"))
+	if page < 1 {
+		page = 1
+	}
+
+	filter := db.UserLogFilter{
+		Query:     q.Get("q"),
+		EventType: q.Get("event"),
+		UserID:    uid,
+		Days:      days,
+		SortBy:    q.Get("sort"),
+		Limit:     perPage,
+		Offset:    (page - 1) * perPage,
+	}
+	logs, total, err := s.store.ListUserLogsPage(filter)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	totalPages := (total + perPage - 1) / perPage
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	if total > 0 && page > totalPages {
+		page = totalPages
+		filter.Offset = (page - 1) * perPage
+		logs, total, err = s.store.ListUserLogsPage(filter)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"logs":        logs,
+		"total":       total,
+		"page":        page,
+		"per_page":    perPage,
+		"total_pages": totalPages,
+	})
+}
+
+func (s *Server) handleAdminSalesCards(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	days := 14
+	if rawDays := q.Get("days"); rawDays != "" {
+		if d, err := strconv.Atoi(rawDays); err == nil {
+			days = d
+		}
+	}
+	kindFilter := strings.TrimSpace(q.Get("kind"))
+	allCards, err := s.store.ListSalesCards(days)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var sumCoin, sumCoinCount, sumVoucher, sumVoucherCount, sumTotal int
+	var sumPartnerShare, sumOwnerNet float64
+	var out []*db.SalesCard
+	for _, c := range allCards {
+		if c.Kind == "coinslot" {
+			if c.Code != "" && c.Code != "direct" {
+				c.Online = s.hub.IsOnline(c.Code)
+			}
+			sumCoin += c.TotalPHP
+			sumCoinCount += c.TxCount
+		} else {
+			sumVoucher += c.TotalPHP
+			sumVoucherCount += c.TxCount
+		}
+		sumTotal += c.TotalPHP
+		sumPartnerShare += c.PartnerSharePHP
+		sumOwnerNet += c.OwnerNetPHP
+		if kindFilter == "" || c.Kind == kindFilter {
+			out = append(out, c)
+		}
+	}
+	partners, _ := s.store.ListPartners()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cards":    out,
+		"partners": partners,
+		"days":     days,
+		"summary": map[string]any{
+			"coin_php":          sumCoin,
+			"coin_count":        sumCoinCount,
+			"voucher_php":       sumVoucher,
+			"voucher_count":     sumVoucherCount,
+			"total_php":         sumTotal,
+			"partner_share_php": sumPartnerShare,
+			"owner_net_php":     sumOwnerNet,
+		},
+	})
+}
+
+func (s *Server) handleAdminDailySales(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	days := 30
+	if rawDays := q.Get("days"); rawDays != "" {
+		if d, err := strconv.Atoi(rawDays); err == nil {
+			days = d
+		}
+	}
+	partnerFilter := q.Get("partner")
+	sourceFilter := q.Get("source")
+	rows, err := s.store.ListDailySalesByPartner(days, partnerFilter, sourceFilter)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var sumCoin, sumVoucher, sumTotal, sumCoinCount, sumVoucherCount int
+	var sumPartnerShare, sumOwnerNet float64
+	for _, row := range rows {
+		sumCoin += row.CoinPHP
+		sumCoinCount += row.CoinCount
+		sumVoucher += row.VoucherPHP
+		sumVoucherCount += row.VoucherCount
+		sumTotal += row.TotalPHP
+		sumPartnerShare += row.PartnerSharePHP
+		sumOwnerNet += row.OwnerNetPHP
+	}
+	partners, _ := s.store.ListPartners()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"rows":     rows,
+		"partners": partners,
+		"summary": map[string]any{
+			"coin_php":          sumCoin,
+			"coin_count":        sumCoinCount,
+			"voucher_php":       sumVoucher,
+			"voucher_count":     sumVoucherCount,
+			"total_php":         sumTotal,
+			"partner_share_php": sumPartnerShare,
+			"owner_net_php":     sumOwnerNet,
+		},
+	})
+}
+
 func (s *Server) handleAdminTransactions(w http.ResponseWriter, r *http.Request) {
-	txs, err := s.store.ListTransactions(200, r.URL.Query().Get("subvendo"), r.URL.Query().Get("type"))
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	days, _ := strconv.Atoi(q.Get("days"))
+	salesOnly := q.Get("sales_only") == "1" || q.Get("sales_only") == "true"
+	txs, err := s.store.ListTransactionsFiltered(
+		limit,
+		q.Get("subvendo"),
+		q.Get("type"),
+		q.Get("partner"),
+		q.Get("date"),
+		days,
+		salesOnly,
+	)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1246,24 +1548,29 @@ func (s *Server) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"settings": st, "config": s.cfg})
 	case http.MethodPut:
 		var req struct {
-			PortalTitle        string `json:"portal_title"`
-			PortalAnnouncement string `json:"portal_announcement"`
-			AllowPause         string `json:"allow_pause"`
-			NewPassword        string `json:"new_password"`
-			DefaultUpKbps      int    `json:"default_up_kbps"`
-			DefaultDownKbps    int    `json:"default_down_kbps"`
+			PortalTitle        *string `json:"portal_title"`
+			PortalAnnouncement *string `json:"portal_announcement"`
+			AllowPause         *string `json:"allow_pause"`
+			NewPassword        string  `json:"new_password"`
+			DefaultUpKbps      int     `json:"default_up_kbps"`
+			DefaultDownKbps    int     `json:"default_down_kbps"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid json")
 			return
 		}
-		if req.PortalTitle != "" {
-			_ = s.store.SetSetting("portal_title", req.PortalTitle)
-			s.cfg.PortalTitle = req.PortalTitle
-		}
-		_ = s.store.SetSetting("portal_announcement", req.PortalAnnouncement)
-		if req.AllowPause == "true" || req.AllowPause == "false" {
-			_ = s.store.SetSetting("allow_pause", req.AllowPause)
+		if req.PortalTitle != nil || req.PortalAnnouncement != nil || req.AllowPause != nil {
+			cur := s.getPortalConfig()
+			if req.PortalTitle != nil && strings.TrimSpace(*req.PortalTitle) != "" {
+				cur.Title = strings.TrimSpace(*req.PortalTitle)
+			}
+			if req.PortalAnnouncement != nil {
+				cur.Announcement = *req.PortalAnnouncement
+			}
+			if req.AllowPause != nil && (*req.AllowPause == "true" || *req.AllowPause == "false") {
+				cur.AllowPause = *req.AllowPause == "true"
+			}
+			_, _ = s.savePortalConfig(cur)
 		}
 		if req.NewPassword != "" {
 			hash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)

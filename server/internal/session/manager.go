@@ -120,9 +120,22 @@ func (m *Manager) TickOnce() {
 	}
 	for _, uid := range expired {
 		bindings, _ := m.store.ListBindingsByUser(uid, true)
+		var ip, mac string
 		for _, b := range bindings {
 			_ = m.net.RevokeClient(b.IPAddress, b.MACAddress)
+			if mac == "" {
+				ip = b.IPAddress
+				mac = b.MACAddress
+			}
 		}
+		_ = m.store.RecordUserLog(&db.UserLog{
+			UserID:     uid,
+			EventType:  "session_expire",
+			Source:     "system",
+			IPAddress:  ip,
+			MACAddress: mac,
+			Detail:     "Session expired",
+		})
 		m.notifyUser(uid)
 	}
 	// Push periodic countdown sync to any connected portal WebSockets
@@ -232,9 +245,19 @@ func (m *Manager) CreditCoins(userID int64, subvendoID *int64, pesos int) (*db.U
 	if err != nil {
 		return nil, 0, err
 	}
+	svLabel := ""
+	if subvendoID != nil && *subvendoID > 0 {
+		if sv, err := m.store.GetSubvendoByID(*subvendoID); err == nil {
+			svLabel = sv.Name
+			if sv.Code != "" {
+				svLabel = fmt.Sprintf("%s (%s)", sv.Name, sv.Code)
+			}
+		}
+	}
 	if err := m.store.AddUserSpentAndTime(userID, pesos, sec, "active"); err != nil {
 		return nil, 0, err
 	}
+	_ = m.store.SetUserAutoPausedOutage(userID, false)
 	_ = m.store.RecordTransaction(&db.Transaction{
 		UserID:       userID,
 		SubvendoID:   subvendoID,
@@ -242,6 +265,21 @@ func (m *Manager) CreditCoins(userID int64, subvendoID *int64, pesos int) (*db.U
 		AmountPHP:    pesos,
 		SecondsDelta: sec,
 		Note:         fmt.Sprintf("Inserted ₱%d", pesos),
+	})
+	detail := fmt.Sprintf("Inserted ₱%d (+%s)", pesos, fmtMinutesLabel(sec))
+	if svLabel != "" {
+		detail = fmt.Sprintf("%s via %s", detail, svLabel)
+	}
+	_ = m.store.RecordUserLog(&db.UserLog{
+		UserID:       userID,
+		EventType:    "coin_add",
+		Source:       "coinslot",
+		SubvendoID:   subvendoID,
+		AmountPHP:    pesos,
+		SecondsDelta: sec,
+		IPAddress:    u.CurrentIP,
+		MACAddress:   u.CurrentMAC,
+		Detail:       detail,
 	})
 	u, err = m.store.GetUserByID(userID)
 	if err != nil {
@@ -264,15 +302,32 @@ func (m *Manager) RedeemVoucher(userID int64, code string) (*db.User, *db.Vouche
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := m.store.AddUserSpentAndTime(userID, 0, v.DurationSeconds, "active"); err != nil {
+	if err := m.store.AddUserSpentAndTime(userID, v.AmountPHP, v.DurationSeconds, "active"); err != nil {
 		return nil, nil, err
 	}
+	_ = m.store.SetUserAutoPausedOutage(userID, false)
 	_ = m.store.RecordTransaction(&db.Transaction{
 		UserID:       userID,
+		PartnerID:    v.PartnerID,
 		Type:         "voucher",
-		AmountPHP:    0,
+		AmountPHP:    v.AmountPHP,
 		SecondsDelta: v.DurationSeconds,
 		Note:         "Voucher " + v.Code,
+	})
+	vDetail := fmt.Sprintf("Redeemed %s (+%s)", v.Code, fmtMinutesLabel(v.DurationSeconds))
+	if v.AmountPHP > 0 {
+		vDetail = fmt.Sprintf("Redeemed %s (₱%d, +%s)", v.Code, v.AmountPHP, fmtMinutesLabel(v.DurationSeconds))
+	}
+	_ = m.store.RecordUserLog(&db.UserLog{
+		UserID:       userID,
+		EventType:    "voucher_redeem",
+		Source:       "voucher",
+		PartnerID:    v.PartnerID,
+		AmountPHP:    v.AmountPHP,
+		SecondsDelta: v.DurationSeconds,
+		IPAddress:    u.CurrentIP,
+		MACAddress:   u.CurrentMAC,
+		Detail:       vDetail,
 	})
 	u, err = m.store.GetUserByID(userID)
 	if err != nil {
@@ -283,7 +338,22 @@ func (m *Manager) RedeemVoucher(userID int64, code string) (*db.User, *db.Vouche
 	return u, v, nil
 }
 
+func fmtMinutesLabel(sec int) string {
+	if sec < 60 {
+		return fmt.Sprintf("%ds", sec)
+	}
+	mins := sec / 60
+	if mins%60 == 0 && mins >= 60 {
+		return fmt.Sprintf("%dh", mins/60)
+	}
+	return fmt.Sprintf("%dm", mins)
+}
+
 func (m *Manager) Pause(userID int64) (*db.User, error) {
+	return m.PauseBy(userID, "portal")
+}
+
+func (m *Manager) PauseBy(userID int64, source string) (*db.User, error) {
 	u, err := m.store.GetUserByID(userID)
 	if err != nil {
 		return nil, err
@@ -294,13 +364,29 @@ func (m *Manager) Pause(userID int64) (*db.User, error) {
 	if err := m.store.SetUserStatusAndTime(userID, "paused", u.RemainingSeconds); err != nil {
 		return nil, err
 	}
+	_ = m.store.SetUserAutoPausedOutage(userID, false)
 	m.revokeUserBindings(userID)
+	if source == "" {
+		source = "portal"
+	}
+	_ = m.store.RecordUserLog(&db.UserLog{
+		UserID:     userID,
+		EventType:  "pause",
+		Source:     source,
+		IPAddress:  u.CurrentIP,
+		MACAddress: u.CurrentMAC,
+		Detail:     fmt.Sprintf("Paused with %s remaining", fmtMinutesLabel(u.RemainingSeconds)),
+	})
 	u, _ = m.store.GetUserByID(userID)
 	m.notifyUser(userID)
 	return u, nil
 }
 
 func (m *Manager) Resume(userID int64) (*db.User, error) {
+	return m.ResumeBy(userID, "portal")
+}
+
+func (m *Manager) ResumeBy(userID int64, source string) (*db.User, error) {
 	u, err := m.store.GetUserByID(userID)
 	if err != nil {
 		return nil, err
@@ -314,6 +400,18 @@ func (m *Manager) Resume(userID int64) (*db.User, error) {
 	if err := m.store.SetUserStatusAndTime(userID, "active", u.RemainingSeconds); err != nil {
 		return nil, err
 	}
+	_ = m.store.SetUserAutoPausedOutage(userID, false)
+	if source == "" {
+		source = "portal"
+	}
+	_ = m.store.RecordUserLog(&db.UserLog{
+		UserID:     userID,
+		EventType:  "resume",
+		Source:     source,
+		IPAddress:  u.CurrentIP,
+		MACAddress: u.CurrentMAC,
+		Detail:     fmt.Sprintf("Resumed with %s remaining", fmtMinutesLabel(u.RemainingSeconds)),
+	})
 	u, _ = m.store.GetUserByID(userID)
 	m.allowUserBindings(u, 0, 0)
 	m.notifyUser(userID)
@@ -352,6 +450,19 @@ func (m *Manager) AdminAdjustTime(userID int64, deltaSeconds int, note string) (
 		SecondsDelta: deltaSeconds,
 		Note:         note,
 	})
+	detail := note
+	if detail == "" {
+		detail = fmt.Sprintf("Admin adjusted time (%+ds)", deltaSeconds)
+	}
+	_ = m.store.RecordUserLog(&db.UserLog{
+		UserID:       userID,
+		EventType:    "admin_time",
+		Source:       "admin",
+		SecondsDelta: deltaSeconds,
+		IPAddress:    u.CurrentIP,
+		MACAddress:   u.CurrentMAC,
+		Detail:       detail,
+	})
 	u, _ = m.store.GetUserByID(userID)
 	if u.Status == "active" || u.IsVIP {
 		m.allowUserBindings(u, 0, 0)
@@ -379,6 +490,20 @@ func (m *Manager) AdminSetBanned(userID int64, banned bool) (*db.User, error) {
 	if banned {
 		m.revokeUserBindings(userID)
 	}
+	evType := "unban"
+	detail := "Unbanned by admin"
+	if banned {
+		evType = "ban"
+		detail = "Banned by admin"
+	}
+	_ = m.store.RecordUserLog(&db.UserLog{
+		UserID:     userID,
+		EventType:  evType,
+		Source:     "admin",
+		IPAddress:  u.CurrentIP,
+		MACAddress: u.CurrentMAC,
+		Detail:     detail,
+	})
 	u, _ = m.store.GetUserByID(userID)
 	m.notifyUser(userID)
 	return u, nil
@@ -399,4 +524,64 @@ func (m *Manager) SyncUserFirewall(userID int64) {
 		m.revokeUserBindings(userID)
 	}
 	m.notifyUser(userID)
+}
+
+// PauseAllActiveForOutage pauses every non-VIP active user with remaining time
+// when WAN internet goes down so their paid balance is preserved until they visit
+// again with connectivity restored.
+func (m *Manager) PauseAllActiveForOutage() int {
+	users, err := m.store.ListAuthorizedUsers()
+	if err != nil {
+		return 0
+	}
+	pausedCount := 0
+	for _, u := range users {
+		if u.Status != "active" || u.IsVIP || u.RemainingSeconds <= 0 {
+			continue
+		}
+		if err := m.store.SetUserStatusAndTime(u.ID, "paused", u.RemainingSeconds); err != nil {
+			continue
+		}
+		_ = m.store.SetUserAutoPausedOutage(u.ID, true)
+		var logIP, logMAC string
+		if bindings, berr := m.store.ListBindingsByUser(u.ID, true); berr == nil {
+			for _, b := range bindings {
+				if logMAC == "" {
+					logIP = b.IPAddress
+					logMAC = b.MACAddress
+				}
+				_ = m.net.RevokeClient(b.IPAddress, b.MACAddress)
+			}
+		} else {
+			m.revokeUserBindings(u.ID)
+		}
+		_ = m.store.RecordUserLog(&db.UserLog{
+			UserID:     u.ID,
+			EventType:  "pause",
+			Source:     "system",
+			IPAddress:  logIP,
+			MACAddress: logMAC,
+			Detail:     fmt.Sprintf("Auto-paused (internet down, %s remaining)", fmtMinutesLabel(u.RemainingSeconds)),
+		})
+		m.notifyUser(u.ID)
+		pausedCount++
+	}
+	return pausedCount
+}
+
+// ResumeFromOutage automatically resumes a user whose session was paused by an
+// internet outage once internet is back and they visit the portal again.
+func (m *Manager) ResumeFromOutage(userID int64) (*db.User, bool, error) {
+	u, err := m.store.GetUserByID(userID)
+	if err != nil {
+		return nil, false, err
+	}
+	if u.Status != "paused" || !u.AutoPausedOutage || u.RemainingSeconds <= 0 {
+		return u, false, nil
+	}
+	updated, err := m.ResumeBy(userID, "system")
+	if err != nil {
+		return u, false, err
+	}
+	return updated, true, nil
 }

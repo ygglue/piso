@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -135,13 +137,103 @@ func (s *Store) migrate() error {
 			key TEXT PRIMARY KEY,
 			value TEXT NOT NULL
 		);`,
+		`CREATE TABLE IF NOT EXISTS partners (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL UNIQUE,
+			share_pct INTEGER NOT NULL DEFAULT 0,
+			notes TEXT NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE TABLE IF NOT EXISTS voucher_batches (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			partner_id INTEGER REFERENCES partners(id) ON DELETE SET NULL,
+			duration_seconds INTEGER NOT NULL,
+			amount_php INTEGER NOT NULL DEFAULT 0,
+			prefix TEXT NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE TABLE IF NOT EXISTS user_logs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			event_type TEXT NOT NULL,
+			source TEXT NOT NULL DEFAULT '',
+			subvendo_id INTEGER REFERENCES subvendos(id) ON DELETE SET NULL,
+			partner_id INTEGER REFERENCES partners(id) ON DELETE SET NULL,
+			amount_php INTEGER NOT NULL DEFAULT 0,
+			seconds_delta INTEGER NOT NULL DEFAULT 0,
+			ip_address TEXT NOT NULL DEFAULT '',
+			mac_address TEXT NOT NULL DEFAULT '',
+			detail TEXT NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_user_logs_created ON user_logs(created_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_user_logs_user ON user_logs(user_id, created_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_user_logs_event ON user_logs(event_type);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.DB.Exec(stmt); err != nil {
 			return err
 		}
 	}
+
+	colAdds := [][3]string{
+		{"vouchers", "batch_id", "INTEGER REFERENCES voucher_batches(id) ON DELETE CASCADE"},
+		{"vouchers", "amount_php", "INTEGER NOT NULL DEFAULT 0"},
+		{"vouchers", "partner_id", "INTEGER REFERENCES partners(id) ON DELETE SET NULL"},
+		{"subvendos", "partner_id", "INTEGER REFERENCES partners(id) ON DELETE SET NULL"},
+		{"transactions", "partner_id", "INTEGER REFERENCES partners(id) ON DELETE SET NULL"},
+		{"users", "public_id", "TEXT NOT NULL DEFAULT ''"},
+		{"users", "auto_paused_outage", "INTEGER NOT NULL DEFAULT 0"},
+	}
+	for _, c := range colAdds {
+		if err := s.ensureColumn(c[0], c[1], c[2]); err != nil {
+			return err
+		}
+	}
+	if err := s.backfillUserPublicIDs(); err != nil {
+		return err
+	}
+	if _, err := s.DB.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_public_id ON users(public_id);`); err != nil {
+		return err
+	}
+	if _, err := s.DB.Exec(`CREATE INDEX IF NOT EXISTS idx_tx_partner_id ON transactions(partner_id);`); err != nil {
+		return err
+	}
+	if _, err := s.DB.Exec(`CREATE INDEX IF NOT EXISTS idx_vouchers_batch_id ON vouchers(batch_id);`); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (s *Store) ensureColumn(table, col, colDef string) error {
+	rows, err := s.DB.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == col {
+			found = true
+			break
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if found {
+		return nil
+	}
+	_, err = s.DB.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, col, colDef))
+	return err
 }
 
 func (s *Store) seedDefaults() error {
@@ -257,15 +349,15 @@ func (s *Store) GetAllSettings() (map[string]string, error) {
 
 // --- Users & Device Bindings ---
 
-const userCols = `id, display_name, device_token, fp_hash, device_model, dhcp_hostname, remaining_seconds, status, is_vip, multi_device, up_kbps, down_kbps, total_spent_php, notes, created_at, last_seen_at`
+const userCols = `id, public_id, display_name, device_token, fp_hash, device_model, dhcp_hostname, remaining_seconds, status, is_vip, multi_device, up_kbps, down_kbps, total_spent_php, notes, created_at, last_seen_at, auto_paused_outage`
 
 func scanUser(scanner interface{ Scan(...any) error }) (*User, error) {
 	var u User
-	var vip, multi int
+	var vip, multi, autoPaused int
 	err := scanner.Scan(
-		&u.ID, &u.DisplayName, &u.DeviceToken, &u.FPHash, &u.DeviceModel, &u.DHCPHostname,
+		&u.ID, &u.PublicID, &u.DisplayName, &u.DeviceToken, &u.FPHash, &u.DeviceModel, &u.DHCPHostname,
 		&u.RemainingSeconds, &u.Status, &vip, &multi, &u.UpKbps, &u.DownKbps,
-		&u.TotalSpentPHP, &u.Notes, &u.CreatedAt, &u.LastSeenAt,
+		&u.TotalSpentPHP, &u.Notes, &u.CreatedAt, &u.LastSeenAt, &autoPaused,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -275,10 +367,100 @@ func scanUser(scanner interface{ Scan(...any) error }) (*User, error) {
 	}
 	u.IsVIP = vip != 0
 	u.MultiDevice = multi != 0
+	u.AutoPausedOutage = autoPaused != 0
 	return &u, nil
 }
 
+const publicIDAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+// RandomUserPublicID returns a 6-character lowercase alphanumeric identifier.
+func RandomUserPublicID() string {
+	const length = 6
+	const limit = 252 // largest multiple of 36 <= 255 for uniform sampling
+	out := make([]byte, length)
+	buf := make([]byte, 16)
+	i := 0
+	for i < length {
+		if _, err := rand.Read(buf); err != nil {
+			// Fallback to timestamp entropy only if crypto/rand fails.
+			n := time.Now().UnixNano()
+			for ; i < length; i++ {
+				out[i] = publicIDAlphabet[int(n%36)]
+				n /= 36
+			}
+			break
+		}
+		for _, b := range buf {
+			if int(b) >= limit {
+				continue
+			}
+			out[i] = publicIDAlphabet[int(b)%len(publicIDAlphabet)]
+			i++
+			if i == length {
+				break
+			}
+		}
+	}
+	return string(out)
+}
+
+func (s *Store) generateUniquePublicID() (string, error) {
+	for attempt := 0; attempt < 32; attempt++ {
+		cand := RandomUserPublicID()
+		var exists int
+		err := s.DB.QueryRow(`SELECT 1 FROM users WHERE public_id = ? LIMIT 1`, cand).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return cand, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("failed to allocate unique public user id")
+}
+
+func (s *Store) backfillUserPublicIDs() error {
+	rows, err := s.DB.Query(`SELECT id FROM users WHERE public_id = ''`)
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		pub, err := s.generateUniquePublicID()
+		if err != nil {
+			return err
+		}
+		if _, err := s.DB.Exec(`UPDATE users SET public_id = ? WHERE id = ?`, pub, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) CreateUser(u *User) error {
+	if u.PublicID == "" {
+		pub, err := s.generateUniquePublicID()
+		if err != nil {
+			return err
+		}
+		u.PublicID = pub
+	} else {
+		u.PublicID = strings.ToLower(strings.TrimSpace(u.PublicID))
+	}
 	if u.DeviceToken == "" {
 		u.DeviceToken = RandomHex(16)
 	}
@@ -287,9 +469,9 @@ func (s *Store) CreateUser(u *User) error {
 	}
 	now := time.Now().UTC()
 	res, err := s.DB.Exec(
-		`INSERT INTO users(display_name, device_token, fp_hash, device_model, dhcp_hostname, remaining_seconds, status, is_vip, multi_device, up_kbps, down_kbps, total_spent_php, notes, created_at, last_seen_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		u.DisplayName, u.DeviceToken, u.FPHash, u.DeviceModel, u.DHCPHostname,
+		`INSERT INTO users(public_id, display_name, device_token, fp_hash, device_model, dhcp_hostname, remaining_seconds, status, is_vip, multi_device, up_kbps, down_kbps, total_spent_php, notes, created_at, last_seen_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		u.PublicID, u.DisplayName, u.DeviceToken, u.FPHash, u.DeviceModel, u.DHCPHostname,
 		u.RemainingSeconds, u.Status, boolToInt(u.IsVIP), boolToInt(u.MultiDevice),
 		u.UpKbps, u.DownKbps, u.TotalSpentPHP, u.Notes, now, now,
 	)
@@ -396,9 +578,9 @@ func (s *Store) ListUsers(query string) ([]*User, error) {
 		rows, err = s.DB.Query(
 			`SELECT DISTINCT u.`+strings.ReplaceAll(userCols, ", ", ", u.")+` FROM users u
 			 LEFT JOIN device_bindings b ON b.user_id = u.id
-			 WHERE u.display_name LIKE ? OR u.device_model LIKE ? OR u.dhcp_hostname LIKE ? OR b.mac_address LIKE ? OR b.ip_address LIKE ?
+			 WHERE u.public_id LIKE ? OR u.display_name LIKE ? OR u.device_model LIKE ? OR u.dhcp_hostname LIKE ? OR b.mac_address LIKE ? OR b.ip_address LIKE ?
 			 ORDER BY u.last_seen_at DESC`,
-			like, like, like, like, like,
+			like, like, like, like, like, like,
 		)
 	}
 	if err != nil {
@@ -466,6 +648,11 @@ func (s *Store) SetUserStatusAndTime(id int64, status string, remainingSeconds i
 	return err
 }
 
+func (s *Store) SetUserAutoPausedOutage(id int64, v bool) error {
+	_, err := s.DB.Exec(`UPDATE users SET auto_paused_outage = ? WHERE id = ?`, boolToInt(v), id)
+	return err
+}
+
 func (s *Store) AddUserSpentAndTime(id int64, addPesos, addSeconds int, status string) error {
 	_, err := s.DB.Exec(
 		`UPDATE users SET remaining_seconds = remaining_seconds + ?, total_spent_php = total_spent_php + ?, status = ?, last_seen_at = ? WHERE id = ?`,
@@ -500,7 +687,7 @@ func (s *Store) TickActiveUsers() ([]int64, error) {
 	rows.Close()
 
 	if len(expired) > 0 {
-		if _, err := tx.Exec(`UPDATE users SET status = 'idle', remaining_seconds = 0 WHERE status = 'active' AND is_vip = 0 AND remaining_seconds <= 0`); err != nil {
+		if _, err := tx.Exec(`UPDATE users SET status = 'idle', remaining_seconds = 0, auto_paused_outage = 0 WHERE status = 'active' AND is_vip = 0 AND remaining_seconds <= 0`); err != nil {
 			return nil, err
 		}
 	}
@@ -558,6 +745,9 @@ func (s *Store) MergeUsers(targetUserID, sourceUserID int64) error {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE transactions SET user_id = ? WHERE user_id = ?`, targetUserID, sourceUserID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE user_logs SET user_id = ? WHERE user_id = ?`, targetUserID, sourceUserID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE vouchers SET redeemed_by_user_id = ? WHERE redeemed_by_user_id = ?`, targetUserID, sourceUserID); err != nil {
@@ -696,59 +886,398 @@ func (s *Store) DeleteRate(id int64) error {
 	return err
 }
 
-// --- Vouchers ---
+// --- Partners ---
+
+func (s *Store) ListPartners() ([]*Partner, error) {
+	rows, err := s.DB.Query(`SELECT id, name, share_pct, notes, created_at FROM partners ORDER BY LOWER(name) ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Partner
+	for rows.Next() {
+		var p Partner
+		if err := rows.Scan(&p.ID, &p.Name, &p.SharePct, &p.Notes, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertPartner(p *Partner) error {
+	p.Name = strings.TrimSpace(p.Name)
+	p.Notes = strings.TrimSpace(p.Notes)
+	if p.Name == "" {
+		return errors.New("partner name is required")
+	}
+	if p.SharePct < 0 {
+		p.SharePct = 0
+	}
+	if p.SharePct > 100 {
+		p.SharePct = 100
+	}
+	if p.ID > 0 {
+		_, err := s.DB.Exec(
+			`UPDATE partners SET name = ?, share_pct = ?, notes = ? WHERE id = ?`,
+			p.Name, p.SharePct, p.Notes, p.ID,
+		)
+		return err
+	}
+	now := time.Now().UTC()
+	res, err := s.DB.Exec(
+		`INSERT INTO partners(name, share_pct, notes, created_at) VALUES(?, ?, ?, ?)`,
+		p.Name, p.SharePct, p.Notes, now,
+	)
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	p.ID = id
+	p.CreatedAt = now
+	return nil
+}
+
+func (s *Store) DeletePartner(id int64) error {
+	_, err := s.DB.Exec(`DELETE FROM partners WHERE id = ?`, id)
+	return err
+}
+
+// --- Vouchers & Batches ---
 
 func (s *Store) CreateVouchers(count, durationSeconds, upKbps, downKbps int, prefix string) ([]*Voucher, error) {
+	return s.CreateVouchersWithOptions(count, durationSeconds, 0, upKbps, downKbps, prefix, nil)
+}
+
+func (s *Store) CreateVouchersWithOptions(count, durationSeconds, amountPHP, upKbps, downKbps int, prefix string, partnerID *int64) ([]*Voucher, error) {
+	_, vouchers, err := s.CreateVoucherBatch(count, durationSeconds, amountPHP, upKbps, downKbps, 6, prefix, partnerID)
+	return vouchers, err
+}
+
+func randomVoucherCode(length int) string {
+	const alphabet = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+	b := make([]byte, length)
+	raw := make([]byte, length)
+	if _, err := rand.Read(raw); err != nil {
+		return RandomHex((length + 1) / 2)[:length]
+	}
+	for i := 0; i < length; i++ {
+		b[i] = alphabet[int(raw[i])%len(alphabet)]
+	}
+	return string(b)
+}
+
+func (s *Store) CreateVoucherBatch(count, durationSeconds, amountPHP, upKbps, downKbps, codeLength int, prefix string, partnerID *int64) (*VoucherBatch, []*Voucher, error) {
 	if count < 1 {
 		count = 1
 	}
+	if amountPHP < 0 {
+		amountPHP = 0
+	}
+	if codeLength <= 0 {
+		codeLength = 6
+	} else if codeLength < 4 {
+		codeLength = 4
+	} else if codeLength > 16 {
+		codeLength = 16
+	}
+	var pID sql.NullInt64
+	if partnerID != nil && *partnerID > 0 {
+		pID = sql.NullInt64{Int64: *partnerID, Valid: true}
+	}
+
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	nowStr := now.Format("2006-01-02 15:04:05")
+	batchName := time.Now().Local().Format("2006-01-02 15:04:05")
+
+	var partnerName string
+	if pID.Valid {
+		_ = tx.QueryRow(`SELECT name FROM partners WHERE id = ?`, pID.Int64).Scan(&partnerName)
+	}
+
+	bres, err := tx.Exec(
+		`INSERT INTO voucher_batches(name, partner_id, duration_seconds, amount_php, prefix, created_at) VALUES(?, ?, ?, ?, ?, ?)`,
+		batchName, pID, durationSeconds, amountPHP, prefix, nowStr,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	batchID, err := bres.LastInsertId()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var pidCopy *int64
+	if pID.Valid {
+		val := pID.Int64
+		pidCopy = &val
+	}
+
 	var created []*Voucher
-	now := time.Now().UTC()
+	upperPrefix := strings.ToUpper(prefix)
 	for i := 0; i < count; i++ {
-		code := strings.ToUpper(prefix + RandomHex(4))
-		res, err := s.DB.Exec(
-			`INSERT INTO vouchers(code, duration_seconds, up_kbps, down_kbps, created_at) VALUES(?, ?, ?, ?, ?)`,
-			code, durationSeconds, upKbps, downKbps, now,
-		)
+		var res sql.Result
+		var code string
+		for attempt := 0; attempt < 5; attempt++ {
+			code = upperPrefix + randomVoucherCode(codeLength)
+			res, err = tx.Exec(
+				`INSERT INTO vouchers(batch_id, code, duration_seconds, amount_php, partner_id, up_kbps, down_kbps, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+				batchID, code, durationSeconds, amountPHP, pID, upKbps, downKbps, nowStr,
+			)
+			if err == nil {
+				break
+			}
+		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		id, _ := res.LastInsertId()
+		bid := batchID
 		created = append(created, &Voucher{
 			ID:              id,
+			BatchID:         &bid,
 			Code:            code,
 			DurationSeconds: durationSeconds,
+			AmountPHP:       amountPHP,
+			PartnerID:       pidCopy,
+			PartnerName:     partnerName,
 			UpKbps:          upKbps,
 			DownKbps:        downKbps,
 			CreatedAt:       now,
 		})
 	}
-	return created, nil
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	batch := &VoucherBatch{
+		ID:              batchID,
+		Name:            batchName,
+		PartnerID:       pidCopy,
+		PartnerName:     partnerName,
+		DurationSeconds: durationSeconds,
+		AmountPHP:       amountPHP,
+		Prefix:          prefix,
+		TotalCount:      len(created),
+		UnusedCount:     len(created),
+		RedeemedCount:   0,
+		CreatedAt:       now,
+	}
+	return batch, created, nil
+}
+
+func (s *Store) ListVoucherBatches(partnerFilter string) ([]*VoucherBatch, error) {
+	q := `SELECT b.id, b.name, b.partner_id, COALESCE(p.name, ''), b.duration_seconds, b.amount_php, b.prefix,
+	             COUNT(v.id) AS total_cnt,
+	             COALESCE(SUM(CASE WHEN v.id IS NOT NULL AND v.redeemed_by_user_id IS NULL THEN 1 ELSE 0 END), 0) AS unused_cnt,
+	             COALESCE(SUM(CASE WHEN v.id IS NOT NULL AND v.redeemed_by_user_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS redeemed_cnt,
+	             b.created_at
+	      FROM voucher_batches b
+	      LEFT JOIN partners p ON p.id = b.partner_id
+	      LEFT JOIN vouchers v ON v.batch_id = b.id
+	      WHERE 1=1`
+	var args []any
+	if partnerFilter == "owner" {
+		q += ` AND b.partner_id IS NULL`
+	} else if pid, err := strconv.ParseInt(partnerFilter, 10, 64); err == nil && pid > 0 {
+		q += ` AND b.partner_id = ?`
+		args = append(args, pid)
+	}
+	q += ` GROUP BY b.id ORDER BY b.id DESC`
+
+	rows, err := s.DB.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*VoucherBatch
+	for rows.Next() {
+		var b VoucherBatch
+		var pid sql.NullInt64
+		if err := rows.Scan(&b.ID, &b.Name, &pid, &b.PartnerName, &b.DurationSeconds, &b.AmountPHP, &b.Prefix, &b.TotalCount, &b.UnusedCount, &b.RedeemedCount, &b.CreatedAt); err != nil {
+			return nil, err
+		}
+		if pid.Valid {
+			val := pid.Int64
+			b.PartnerID = &val
+		}
+		out = append(out, &b)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Include legacy unbatched vouchers as a virtual file if any exist
+	lq := `SELECT COUNT(*),
+	              COALESCE(SUM(CASE WHEN redeemed_by_user_id IS NULL THEN 1 ELSE 0 END), 0),
+	              COALESCE(SUM(CASE WHEN redeemed_by_user_id IS NOT NULL THEN 1 ELSE 0 END), 0),
+	              COALESCE(MIN(duration_seconds), 0),
+	              COALESCE(MIN(amount_php), 0)
+	       FROM vouchers WHERE batch_id IS NULL`
+	var lArgs []any
+	if partnerFilter == "owner" {
+		lq += ` AND partner_id IS NULL`
+	} else if pid, err := strconv.ParseInt(partnerFilter, 10, 64); err == nil && pid > 0 {
+		lq += ` AND partner_id = ?`
+		lArgs = append(lArgs, pid)
+	}
+	var lTotal, lUnused, lRedeemed, lDur, lAmt int
+	if err := s.DB.QueryRow(lq, lArgs...).Scan(&lTotal, &lUnused, &lRedeemed, &lDur, &lAmt); err == nil && lTotal > 0 {
+		out = append(out, &VoucherBatch{
+			ID:              0,
+			Name:            "Legacy / Unbatched",
+			DurationSeconds: lDur,
+			AmountPHP:       lAmt,
+			TotalCount:      lTotal,
+			UnusedCount:     lUnused,
+			RedeemedCount:   lRedeemed,
+			CreatedAt:       time.Now().UTC(),
+		})
+	}
+	return out, nil
+}
+
+func (s *Store) GetVoucherBatch(id int64) (*VoucherBatch, []*Voucher, error) {
+	var b VoucherBatch
+	if id == 0 {
+		b = VoucherBatch{ID: 0, Name: "Legacy / Unbatched", CreatedAt: time.Now().UTC()}
+	} else {
+		var pid sql.NullInt64
+		err := s.DB.QueryRow(`
+			SELECT b.id, b.name, b.partner_id, COALESCE(p.name, ''), b.duration_seconds, b.amount_php, b.prefix, b.created_at
+			FROM voucher_batches b
+			LEFT JOIN partners p ON p.id = b.partner_id
+			WHERE b.id = ?`, id).
+			Scan(&b.ID, &b.Name, &pid, &b.PartnerName, &b.DurationSeconds, &b.AmountPHP, &b.Prefix, &b.CreatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if pid.Valid {
+			val := pid.Int64
+			b.PartnerID = &val
+		}
+	}
+
+	cond := "v.batch_id = ?"
+	var args []any
+	if id == 0 {
+		cond = "v.batch_id IS NULL"
+	} else {
+		args = append(args, id)
+	}
+	rows, err := s.DB.Query(`
+		SELECT v.id, v.batch_id, v.code, v.duration_seconds, v.amount_php, v.partner_id, COALESCE(p.name, ''),
+		       v.up_kbps, v.down_kbps, v.redeemed_by_user_id, COALESCE(u.display_name, ''), v.redeemed_at, v.created_at
+		FROM vouchers v
+		LEFT JOIN partners p ON p.id = v.partner_id
+		LEFT JOIN users u ON u.id = v.redeemed_by_user_id
+		WHERE `+cond+`
+		ORDER BY v.id ASC`, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	var list []*Voucher
+	for rows.Next() {
+		v, err := scanVoucherRow(rows)
+		if err != nil {
+			return nil, nil, err
+		}
+		list = append(list, v)
+		b.TotalCount++
+		if v.RedeemedAt != nil {
+			b.RedeemedCount++
+		} else {
+			b.UnusedCount++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	if id == 0 && len(list) == 0 {
+		return nil, nil, ErrNotFound
+	}
+	if id == 0 && len(list) > 0 {
+		b.DurationSeconds = list[0].DurationSeconds
+		b.AmountPHP = list[0].AmountPHP
+	}
+	return &b, list, nil
+}
+
+func (s *Store) DeleteVoucherBatch(id int64) error {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if id == 0 {
+		if _, err := tx.Exec(`DELETE FROM vouchers WHERE batch_id IS NULL`); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if _, err := tx.Exec(`DELETE FROM vouchers WHERE batch_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM voucher_batches WHERE id = ?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func scanVoucherRow(scanner interface{ Scan(...any) error }) (*Voucher, error) {
+	var v Voucher
+	var bid, pid, uid sql.NullInt64
+	var rat sql.NullTime
+	if err := scanner.Scan(&v.ID, &bid, &v.Code, &v.DurationSeconds, &v.AmountPHP, &pid, &v.PartnerName, &v.UpKbps, &v.DownKbps, &uid, &v.RedeemedByName, &rat, &v.CreatedAt); err != nil {
+		return nil, err
+	}
+	if bid.Valid {
+		val := bid.Int64
+		v.BatchID = &val
+	}
+	if pid.Valid {
+		val := pid.Int64
+		v.PartnerID = &val
+	}
+	if uid.Valid {
+		val := uid.Int64
+		v.RedeemedByUserID = &val
+	}
+	if rat.Valid {
+		t := rat.Time
+		v.RedeemedAt = &t
+	}
+	return &v, nil
 }
 
 func (s *Store) ListVouchers() ([]*Voucher, error) {
-	rows, err := s.DB.Query(`SELECT id, code, duration_seconds, up_kbps, down_kbps, redeemed_by_user_id, redeemed_at, created_at FROM vouchers ORDER BY id DESC`)
+	rows, err := s.DB.Query(`
+		SELECT v.id, v.batch_id, v.code, v.duration_seconds, v.amount_php, v.partner_id, COALESCE(p.name, ''),
+		       v.up_kbps, v.down_kbps, v.redeemed_by_user_id, COALESCE(u.display_name, ''), v.redeemed_at, v.created_at
+		FROM vouchers v
+		LEFT JOIN partners p ON p.id = v.partner_id
+		LEFT JOIN users u ON u.id = v.redeemed_by_user_id
+		ORDER BY v.id DESC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []*Voucher
 	for rows.Next() {
-		var v Voucher
-		var uid sql.NullInt64
-		var rat sql.NullTime
-		if err := rows.Scan(&v.ID, &v.Code, &v.DurationSeconds, &v.UpKbps, &v.DownKbps, &uid, &rat, &v.CreatedAt); err != nil {
+		v, err := scanVoucherRow(rows)
+		if err != nil {
 			return nil, err
 		}
-		if uid.Valid {
-			val := uid.Int64
-			v.RedeemedByUserID = &val
-		}
-		if rat.Valid {
-			t := rat.Time
-			v.RedeemedAt = &t
-		}
-		out = append(out, &v)
+		out = append(out, v)
 	}
 	return out, rows.Err()
 }
@@ -762,16 +1291,23 @@ func (s *Store) RedeemVoucher(code string, userID int64) (*Voucher, error) {
 	defer tx.Rollback()
 
 	var v Voucher
-	var uid sql.NullInt64
+	var pid, uid sql.NullInt64
 	err = tx.QueryRow(
-		`SELECT id, code, duration_seconds, up_kbps, down_kbps, redeemed_by_user_id FROM vouchers WHERE code = ?`,
+		`SELECT v.id, v.code, v.duration_seconds, v.amount_php, v.partner_id, COALESCE(p.name, ''), v.up_kbps, v.down_kbps, v.redeemed_by_user_id
+		 FROM vouchers v
+		 LEFT JOIN partners p ON p.id = v.partner_id
+		 WHERE v.code = ?`,
 		code,
-	).Scan(&v.ID, &v.Code, &v.DurationSeconds, &v.UpKbps, &v.DownKbps, &uid)
+	).Scan(&v.ID, &v.Code, &v.DurationSeconds, &v.AmountPHP, &pid, &v.PartnerName, &v.UpKbps, &v.DownKbps, &uid)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
+	}
+	if pid.Valid {
+		val := pid.Int64
+		v.PartnerID = &val
 	}
 	if uid.Valid {
 		return nil, errors.New("voucher already redeemed")
@@ -795,43 +1331,17 @@ func (s *Store) DeleteVoucher(id int64) error {
 
 // --- Subvendos ---
 
-func (s *Store) ListSubvendos() ([]*Subvendo, error) {
-	rows, err := s.DB.Query(`SELECT id, name, code, secret, location, enabled, last_ip, last_seen_at, firmware_version, rssi FROM subvendos ORDER BY id ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []*Subvendo
-	for rows.Next() {
-		var sv Subvendo
-		var en int
-		var ls sql.NullTime
-		if err := rows.Scan(&sv.ID, &sv.Name, &sv.Code, &sv.Secret, &sv.Location, &en, &sv.LastIP, &ls, &sv.FirmwareVersion, &sv.RSSI); err != nil {
-			return nil, err
-		}
-		sv.Enabled = en != 0
-		if ls.Valid {
-			t := ls.Time
-			sv.LastSeenAt = &t
-		}
-		out = append(out, &sv)
-	}
-	return out, rows.Err()
-}
-
-func (s *Store) GetSubvendoByCode(code string) (*Subvendo, error) {
+func scanSubvendo(scanner interface{ Scan(...any) error }) (*Subvendo, error) {
 	var sv Subvendo
+	var pid sql.NullInt64
 	var en int
 	var ls sql.NullTime
-	err := s.DB.QueryRow(
-		`SELECT id, name, code, secret, location, enabled, last_ip, last_seen_at, firmware_version, rssi FROM subvendos WHERE code = ?`,
-		code,
-	).Scan(&sv.ID, &sv.Name, &sv.Code, &sv.Secret, &sv.Location, &en, &sv.LastIP, &ls, &sv.FirmwareVersion, &sv.RSSI)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
+	if err := scanner.Scan(&sv.ID, &sv.Name, &sv.Code, &sv.Secret, &sv.Location, &pid, &sv.PartnerName, &en, &sv.LastIP, &ls, &sv.FirmwareVersion, &sv.RSSI); err != nil {
 		return nil, err
+	}
+	if pid.Valid {
+		val := pid.Int64
+		sv.PartnerID = &val
 	}
 	sv.Enabled = en != 0
 	if ls.Valid {
@@ -841,19 +1351,76 @@ func (s *Store) GetSubvendoByCode(code string) (*Subvendo, error) {
 	return &sv, nil
 }
 
+func (s *Store) ListSubvendos() ([]*Subvendo, error) {
+	rows, err := s.DB.Query(`
+		SELECT sv.id, sv.name, sv.code, sv.secret, sv.location, sv.partner_id, COALESCE(p.name, ''), sv.enabled, sv.last_ip, sv.last_seen_at, sv.firmware_version, sv.rssi
+		FROM subvendos sv
+		LEFT JOIN partners p ON p.id = sv.partner_id
+		ORDER BY sv.id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Subvendo
+	for rows.Next() {
+		sv, err := scanSubvendo(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sv)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetSubvendoByCode(code string) (*Subvendo, error) {
+	sv, err := scanSubvendo(s.DB.QueryRow(`
+		SELECT sv.id, sv.name, sv.code, sv.secret, sv.location, sv.partner_id, COALESCE(p.name, ''), sv.enabled, sv.last_ip, sv.last_seen_at, sv.firmware_version, sv.rssi
+		FROM subvendos sv
+		LEFT JOIN partners p ON p.id = sv.partner_id
+		WHERE sv.code = ?`, code))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return sv, err
+}
+
+func (s *Store) GetSubvendoByID(id int64) (*Subvendo, error) {
+	sv, err := scanSubvendo(s.DB.QueryRow(`
+		SELECT sv.id, sv.name, sv.code, sv.secret, sv.location, sv.partner_id, COALESCE(p.name, ''), sv.enabled, sv.last_ip, sv.last_seen_at, sv.firmware_version, sv.rssi
+		FROM subvendos sv
+		LEFT JOIN partners p ON p.id = sv.partner_id
+		WHERE sv.id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return sv, err
+}
+
 func (s *Store) UpsertSubvendo(sv *Subvendo) error {
-	if sv.Secret == "" {
+	if sv.Secret == "" && sv.ID == 0 {
 		sv.Secret = RandomHex(16)
 	}
+	sv.PartnerID = nil
+	sv.PartnerName = ""
 	if sv.ID > 0 {
+		if sv.Secret != "" {
+			_, err := s.DB.Exec(
+				`UPDATE subvendos SET name = ?, code = ?, secret = ?, location = ?, partner_id = NULL, enabled = ? WHERE id = ?`,
+				sv.Name, sv.Code, sv.Secret, sv.Location, boolToInt(sv.Enabled), sv.ID,
+			)
+			return err
+		}
 		_, err := s.DB.Exec(
-			`UPDATE subvendos SET name = ?, code = ?, secret = ?, location = ?, enabled = ? WHERE id = ?`,
-			sv.Name, sv.Code, sv.Secret, sv.Location, boolToInt(sv.Enabled), sv.ID,
+			`UPDATE subvendos SET name = ?, code = ?, location = ?, partner_id = NULL, enabled = ? WHERE id = ?`,
+			sv.Name, sv.Code, sv.Location, boolToInt(sv.Enabled), sv.ID,
 		)
 		return err
 	}
+	if sv.Secret == "" {
+		sv.Secret = RandomHex(16)
+	}
 	res, err := s.DB.Exec(
-		`INSERT INTO subvendos(name, code, secret, location, enabled) VALUES(?, ?, ?, ?, ?)`,
+		`INSERT INTO subvendos(name, code, secret, location, partner_id, enabled) VALUES(?, ?, ?, ?, NULL, ?)`,
 		sv.Name, sv.Code, sv.Secret, sv.Location, boolToInt(sv.Enabled),
 	)
 	if err != nil {
@@ -877,17 +1444,179 @@ func (s *Store) DeleteSubvendo(id int64) error {
 	return err
 }
 
+// --- User Activity Logs ---
+
+type UserLogFilter struct {
+	Query     string
+	EventType string
+	UserID    int64
+	Days      int
+	SortBy    string // "time" (default) | "user"
+	Limit     int
+	Offset    int
+}
+
+func (s *Store) RecordUserLog(l *UserLog) error {
+	now := time.Now().UTC().Truncate(time.Second)
+	nowStr := now.Format("2006-01-02 15:04:05")
+	var svID, pID sql.NullInt64
+	if l.SubvendoID != nil && *l.SubvendoID > 0 {
+		svID = sql.NullInt64{Int64: *l.SubvendoID, Valid: true}
+	}
+	if l.PartnerID != nil && *l.PartnerID > 0 {
+		pID = sql.NullInt64{Int64: *l.PartnerID, Valid: true}
+	}
+	res, err := s.DB.Exec(
+		`INSERT INTO user_logs(user_id, event_type, source, subvendo_id, partner_id, amount_php, seconds_delta, ip_address, mac_address, detail, created_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		l.UserID, l.EventType, l.Source, svID, pID, l.AmountPHP, l.SecondsDelta, l.IPAddress, NormalizeMAC(l.MACAddress), l.Detail, nowStr,
+	)
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	l.ID = id
+	l.CreatedAt = now
+	return nil
+}
+
+func (s *Store) RecordLoginIfNotRecent(userID int64, ip, mac, detail string, within time.Duration) error {
+	mac = NormalizeMAC(mac)
+	var lastIP, lastMAC string
+	var lastTime time.Time
+	err := s.DB.QueryRow(
+		`SELECT ip_address, mac_address, created_at FROM user_logs WHERE user_id = ? AND event_type = 'login' ORDER BY id DESC LIMIT 1`,
+		userID,
+	).Scan(&lastIP, &lastMAC, &lastTime)
+	if err == nil && lastIP == ip && lastMAC == mac && time.Since(lastTime) < within {
+		return nil
+	}
+	return s.RecordUserLog(&UserLog{
+		UserID:     userID,
+		EventType:  "login",
+		Source:     "portal",
+		IPAddress:  ip,
+		MACAddress: mac,
+		Detail:     detail,
+	})
+}
+
+func buildUserLogWhere(f UserLogFilter) (string, []any) {
+	where := ` FROM user_logs l
+	      LEFT JOIN users u ON u.id = l.user_id
+	      LEFT JOIN subvendos sv ON sv.id = l.subvendo_id
+	      LEFT JOIN partners p ON p.id = l.partner_id
+	      WHERE 1=1`
+	var args []any
+	if f.UserID > 0 {
+		where += ` AND l.user_id = ?`
+		args = append(args, f.UserID)
+	}
+	if f.Days > 0 {
+		where += ` AND date(substr(l.created_at, 1, 19), 'localtime') >= date('now', 'localtime', ?)`
+		args = append(args, fmt.Sprintf("-%d days", f.Days-1))
+	}
+	switch strings.TrimSpace(f.EventType) {
+	case "", "all":
+	case "pause_resume":
+		where += ` AND l.event_type IN ('pause', 'resume')`
+	case "admin":
+		where += ` AND l.event_type IN ('admin_time', 'ban', 'unban', 'merge')`
+	default:
+		where += ` AND l.event_type = ?`
+		args = append(args, strings.TrimSpace(f.EventType))
+	}
+	if search := strings.TrimSpace(f.Query); search != "" {
+		like := "%" + search + "%"
+		where += ` AND (u.public_id LIKE ? OR u.display_name LIKE ? OR u.device_model LIKE ? OR u.dhcp_hostname LIKE ? OR l.ip_address LIKE ? OR l.mac_address LIKE ? OR l.detail LIKE ? OR sv.code LIKE ? OR p.name LIKE ?)`
+		args = append(args, like, like, like, like, like, like, like, like, like)
+	}
+	return where, args
+}
+
+func (s *Store) ListUserLogs(f UserLogFilter) ([]*UserLog, error) {
+	if f.Limit <= 0 {
+		f.Limit = 250
+	}
+	logs, _, err := s.ListUserLogsPage(f)
+	return logs, err
+}
+
+func (s *Store) ListUserLogsPage(f UserLogFilter) ([]*UserLog, int, error) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 25
+	} else if limit > 1000 {
+		limit = 1000
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	whereClause, args := buildUserLogWhere(f)
+	var total int
+	if err := s.DB.QueryRow(`SELECT COUNT(*)`+whereClause, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	q := `SELECT l.id, l.user_id, COALESCE(u.public_id, ''), COALESCE(u.display_name, ''), COALESCE(u.device_model, u.dhcp_hostname, ''),
+	             l.event_type, l.source, l.subvendo_id, COALESCE(sv.code, ''),
+	             l.partner_id, COALESCE(p.name, ''), l.amount_php, l.seconds_delta,
+	             l.ip_address, l.mac_address, l.detail, l.created_at` + whereClause
+	if f.SortBy == "user" {
+		q += ` ORDER BY LOWER(COALESCE(u.display_name, '')) ASC, l.user_id ASC, l.id DESC`
+	} else {
+		q += ` ORDER BY l.id DESC`
+	}
+	q += ` LIMIT ? OFFSET ?`
+	queryArgs := append(append([]any(nil), args...), limit, offset)
+
+	rows, err := s.DB.Query(q, queryArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var out []*UserLog
+	for rows.Next() {
+		var l UserLog
+		var svID, pID sql.NullInt64
+		if err := rows.Scan(
+			&l.ID, &l.UserID, &l.UserPublicID, &l.UserName, &l.DeviceModel,
+			&l.EventType, &l.Source, &svID, &l.SubvendoCode,
+			&pID, &l.PartnerName, &l.AmountPHP, &l.SecondsDelta,
+			&l.IPAddress, &l.MACAddress, &l.Detail, &l.CreatedAt,
+		); err != nil {
+			return nil, 0, err
+		}
+		if svID.Valid {
+			v := svID.Int64
+			l.SubvendoID = &v
+		}
+		if pID.Valid {
+			v := pID.Int64
+			l.PartnerID = &v
+		}
+		out = append(out, &l)
+	}
+	return out, total, rows.Err()
+}
+
 // --- Transactions & Stats ---
 
 func (s *Store) RecordTransaction(tx *Transaction) error {
-	now := time.Now().UTC()
-	var svID sql.NullInt64
-	if tx.SubvendoID != nil {
+	now := time.Now().UTC().Truncate(time.Second)
+	nowStr := now.Format("2006-01-02 15:04:05")
+	var svID, pID sql.NullInt64
+	if tx.SubvendoID != nil && *tx.SubvendoID > 0 {
 		svID = sql.NullInt64{Int64: *tx.SubvendoID, Valid: true}
 	}
+	if tx.PartnerID != nil && *tx.PartnerID > 0 {
+		pID = sql.NullInt64{Int64: *tx.PartnerID, Valid: true}
+	}
 	res, err := s.DB.Exec(
-		`INSERT INTO transactions(user_id, subvendo_id, type, amount_php, seconds_delta, note, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)`,
-		tx.UserID, svID, tx.Type, tx.AmountPHP, tx.SecondsDelta, tx.Note, now,
+		`INSERT INTO transactions(user_id, subvendo_id, partner_id, type, amount_php, seconds_delta, note, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+		tx.UserID, svID, pID, tx.Type, tx.AmountPHP, tx.SecondsDelta, tx.Note, nowStr,
 	)
 	if err != nil {
 		return err
@@ -899,22 +1628,45 @@ func (s *Store) RecordTransaction(tx *Transaction) error {
 }
 
 func (s *Store) ListTransactions(limit int, subvendoCode, txType string) ([]*Transaction, error) {
+	return s.ListTransactionsFiltered(limit, subvendoCode, txType, "", "", 0, false)
+}
+
+func (s *Store) ListTransactionsFiltered(limit int, subvendoCode, txType, partnerFilter, dateStr string, days int, salesOnly bool) ([]*Transaction, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
-	q := `SELECT t.id, t.user_id, COALESCE(u.display_name, ''), t.subvendo_id, COALESCE(sv.code, ''), t.type, t.amount_php, t.seconds_delta, t.note, t.created_at
+	q := `SELECT t.id, t.user_id, COALESCE(u.display_name, ''), t.subvendo_id, COALESCE(sv.code, ''), t.partner_id, COALESCE(p.name, ''), t.type, t.amount_php, t.seconds_delta, t.note, t.created_at
 		  FROM transactions t
 		  LEFT JOIN users u ON u.id = t.user_id
 		  LEFT JOIN subvendos sv ON sv.id = t.subvendo_id
+		  LEFT JOIN partners p ON p.id = t.partner_id
 		  WHERE 1=1`
 	var args []any
-	if subvendoCode != "" {
+	if salesOnly {
+		q += ` AND t.type IN ('coin', 'voucher')`
+	}
+	if subvendoCode == "direct" {
+		q += ` AND t.subvendo_id IS NULL`
+	} else if subvendoCode != "" {
 		q += ` AND sv.code = ?`
 		args = append(args, subvendoCode)
 	}
 	if txType != "" {
 		q += ` AND t.type = ?`
 		args = append(args, txType)
+	}
+	if partnerFilter == "owner" {
+		q += ` AND t.partner_id IS NULL`
+	} else if pid, err := strconv.ParseInt(partnerFilter, 10, 64); err == nil && pid > 0 {
+		q += ` AND t.partner_id = ?`
+		args = append(args, pid)
+	}
+	if dateStr != "" {
+		q += ` AND date(substr(t.created_at, 1, 19), 'localtime') = ?`
+		args = append(args, dateStr)
+	} else if days > 0 {
+		q += ` AND date(substr(t.created_at, 1, 19), 'localtime') >= date('now', 'localtime', ?)`
+		args = append(args, fmt.Sprintf("-%d days", days-1))
 	}
 	q += ` ORDER BY t.id DESC LIMIT ?`
 	args = append(args, limit)
@@ -927,17 +1679,235 @@ func (s *Store) ListTransactions(limit int, subvendoCode, txType string) ([]*Tra
 	var out []*Transaction
 	for rows.Next() {
 		var t Transaction
-		var svID sql.NullInt64
-		if err := rows.Scan(&t.ID, &t.UserID, &t.UserName, &svID, &t.SubvendoCode, &t.Type, &t.AmountPHP, &t.SecondsDelta, &t.Note, &t.CreatedAt); err != nil {
+		var svID, pID sql.NullInt64
+		if err := rows.Scan(&t.ID, &t.UserID, &t.UserName, &svID, &t.SubvendoCode, &pID, &t.PartnerName, &t.Type, &t.AmountPHP, &t.SecondsDelta, &t.Note, &t.CreatedAt); err != nil {
 			return nil, err
 		}
 		if svID.Valid {
 			v := svID.Int64
 			t.SubvendoID = &v
 		}
+		if pID.Valid {
+			v := pID.Int64
+			t.PartnerID = &v
+		}
 		out = append(out, &t)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) ListDailySalesByPartner(days int, partnerFilter, sourceFilter string) ([]*DailyPartnerSales, error) {
+	q := `SELECT date(substr(t.created_at, 1, 19), 'localtime') AS sale_date,
+	             t.partner_id,
+	             COALESCE(p.name, 'Owner / Direct') AS partner_name,
+	             COALESCE(p.share_pct, 0) AS share_pct,
+	             COALESCE(SUM(CASE WHEN t.type = 'coin' THEN t.amount_php ELSE 0 END), 0) AS coin_php,
+	             COALESCE(SUM(CASE WHEN t.type = 'coin' THEN 1 ELSE 0 END), 0) AS coin_cnt,
+	             COALESCE(SUM(CASE WHEN t.type = 'voucher' THEN t.amount_php ELSE 0 END), 0) AS voucher_php,
+	             COALESCE(SUM(CASE WHEN t.type = 'voucher' THEN 1 ELSE 0 END), 0) AS voucher_cnt,
+	             COALESCE(SUM(t.amount_php), 0) AS total_php
+	      FROM transactions t
+	      LEFT JOIN partners p ON p.id = t.partner_id
+	      WHERE t.type IN ('coin', 'voucher')`
+	var args []any
+	if sourceFilter == "coin" || sourceFilter == "voucher" {
+		q += ` AND t.type = ?`
+		args = append(args, sourceFilter)
+	}
+	if days > 0 {
+		q += ` AND date(substr(t.created_at, 1, 19), 'localtime') >= date('now', 'localtime', ?)`
+		args = append(args, fmt.Sprintf("-%d days", days-1))
+	}
+	if partnerFilter == "owner" {
+		q += ` AND t.partner_id IS NULL`
+	} else if pid, err := strconv.ParseInt(partnerFilter, 10, 64); err == nil && pid > 0 {
+		q += ` AND t.partner_id = ?`
+		args = append(args, pid)
+	}
+	q += ` GROUP BY sale_date, t.partner_id
+	       ORDER BY sale_date DESC, total_php DESC, partner_name ASC`
+
+	rows, err := s.DB.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*DailyPartnerSales
+	for rows.Next() {
+		var row DailyPartnerSales
+		var pid sql.NullInt64
+		if err := rows.Scan(
+			&row.Date, &pid, &row.PartnerName, &row.SharePct,
+			&row.CoinPHP, &row.CoinCount, &row.VoucherPHP, &row.VoucherCount, &row.TotalPHP,
+		); err != nil {
+			return nil, err
+		}
+		if pid.Valid {
+			v := pid.Int64
+			row.PartnerID = &v
+		}
+		if row.SharePct > 0 {
+			row.PartnerSharePHP = math.Round(float64(row.TotalPHP)*float64(row.SharePct)) / 100
+		}
+		row.OwnerNetPHP = math.Round((float64(row.TotalPHP)-row.PartnerSharePHP)*100) / 100
+		out = append(out, &row)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListSalesCards(days int) ([]*SalesCard, error) {
+	if days <= 0 {
+		days = 14
+	}
+	if days > 90 {
+		days = 90
+	}
+
+	nowLocal := time.Now().Local()
+	todayStr := nowLocal.Format("2006-01-02")
+	dates := make([]string, days)
+	for i := 0; i < days; i++ {
+		dates[i] = nowLocal.AddDate(0, 0, -(days-1)+i).Format("2006-01-02")
+	}
+	startDate := dates[0]
+
+	type agg struct {
+		amt int
+		cnt int
+	}
+
+	// Query coinslot (sub-vendo) daily totals
+	coinMap := make(map[int64]map[string]agg)
+	coinRows, err := s.DB.Query(`
+		SELECT date(substr(created_at, 1, 19), 'localtime') AS d,
+		       COALESCE(subvendo_id, 0) AS sv_id,
+		       COALESCE(SUM(amount_php), 0) AS amt,
+		       COUNT(*) AS cnt
+		FROM transactions
+		WHERE type = 'coin'
+		  AND date(substr(created_at, 1, 19), 'localtime') >= ?
+		GROUP BY d, sv_id`, startDate)
+	if err != nil {
+		return nil, err
+	}
+	for coinRows.Next() {
+		var d string
+		var svID int64
+		var a agg
+		if err := coinRows.Scan(&d, &svID, &a.amt, &a.cnt); err != nil {
+			coinRows.Close()
+			return nil, err
+		}
+		if coinMap[svID] == nil {
+			coinMap[svID] = make(map[string]agg)
+		}
+		coinMap[svID][d] = a
+	}
+	coinRows.Close()
+	if err := coinRows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Query partner voucher daily totals
+	voucherMap := make(map[int64]map[string]agg)
+	vRows, err := s.DB.Query(`
+		SELECT date(substr(created_at, 1, 19), 'localtime') AS d,
+		       COALESCE(partner_id, 0) AS p_id,
+		       COALESCE(SUM(amount_php), 0) AS amt,
+		       COUNT(*) AS cnt
+		FROM transactions
+		WHERE type = 'voucher'
+		  AND date(substr(created_at, 1, 19), 'localtime') >= ?
+		GROUP BY d, p_id`, startDate)
+	if err != nil {
+		return nil, err
+	}
+	for vRows.Next() {
+		var d string
+		var pID int64
+		var a agg
+		if err := vRows.Scan(&d, &pID, &a.amt, &a.cnt); err != nil {
+			vRows.Close()
+			return nil, err
+		}
+		if voucherMap[pID] == nil {
+			voucherMap[pID] = make(map[string]agg)
+		}
+		voucherMap[pID][d] = a
+	}
+	vRows.Close()
+	if err := vRows.Err(); err != nil {
+		return nil, err
+	}
+
+	buildCard := func(key, kind string, id int64, code, title, subtitle string, sharePct int, dayData map[string]agg) *SalesCard {
+		card := &SalesCard{
+			Key:      key,
+			Kind:     kind,
+			ID:       id,
+			Code:     code,
+			Title:    title,
+			Subtitle: subtitle,
+			SharePct: sharePct,
+			Series:   make([]SalesDayPoint, len(dates)),
+		}
+		for i, d := range dates {
+			a := dayData[d]
+			card.Series[i] = SalesDayPoint{Date: d, AmountPHP: a.amt, Count: a.cnt}
+			card.TotalPHP += a.amt
+			card.TxCount += a.cnt
+			if d == todayStr {
+				card.TodayPHP = a.amt
+			}
+		}
+		if sharePct > 0 {
+			card.PartnerSharePHP = math.Round(float64(card.TotalPHP)*float64(sharePct)) / 100
+		}
+		card.OwnerNetPHP = math.Round((float64(card.TotalPHP)-card.PartnerSharePHP)*100) / 100
+		return card
+	}
+
+	var cards []*SalesCard
+
+	vendos, err := s.ListSubvendos()
+	if err != nil {
+		return nil, err
+	}
+	for _, sv := range vendos {
+		sub := sv.Code
+		if sv.Location != "" {
+			sub += " • " + sv.Location
+		}
+		cards = append(cards, buildCard(
+			fmt.Sprintf("coinslot:%d", sv.ID), "coinslot", sv.ID, sv.Code, sv.Name, sub, 0, coinMap[sv.ID],
+		))
+	}
+	if len(coinMap[0]) > 0 {
+		cards = append(cards, buildCard(
+			"coinslot:direct", "coinslot", 0, "direct", "Direct Coinslot", "Portal / Unassigned", 0, coinMap[0],
+		))
+	}
+
+	partners, err := s.ListPartners()
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range partners {
+		sub := "Voucher Partner"
+		if p.SharePct > 0 {
+			sub = fmt.Sprintf("Partner • %d%% share", p.SharePct)
+		}
+		cards = append(cards, buildCard(
+			fmt.Sprintf("partner:%d", p.ID), "partner", p.ID, "", p.Name, sub, p.SharePct, voucherMap[p.ID],
+		))
+	}
+	if len(voucherMap[0]) > 0 {
+		cards = append(cards, buildCard(
+			"partner:owner", "partner", 0, "owner", "Owner / Direct Vouchers", "Direct issue", 0, voucherMap[0],
+		))
+	}
+
+	return cards, nil
 }
 
 func (s *Store) GetStats(onlineVendos int) (*StatsSummary, error) {
@@ -946,7 +1916,7 @@ func (s *Store) GetStats(onlineVendos int) (*StatsSummary, error) {
 	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM users WHERE status = 'active'`).Scan(&st.ActiveUsers)
 	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM users WHERE status = 'paused'`).Scan(&st.PausedUsers)
 	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&st.TotalUsers)
-	_ = s.DB.QueryRow(`SELECT COALESCE(SUM(amount_php), 0) FROM transactions WHERE date(created_at, 'localtime') = date('now', 'localtime')`).Scan(&st.TodaySalesPHP)
+	_ = s.DB.QueryRow(`SELECT COALESCE(SUM(amount_php), 0) FROM transactions WHERE date(substr(created_at, 1, 19), 'localtime') = date('now', 'localtime')`).Scan(&st.TodaySalesPHP)
 	_ = s.DB.QueryRow(`SELECT COALESCE(SUM(amount_php), 0) FROM transactions`).Scan(&st.TotalSalesPHP)
 	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM subvendos`).Scan(&st.TotalVendos)
 	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM vouchers WHERE redeemed_by_user_id IS NULL`).Scan(&st.UnusedVouchers)

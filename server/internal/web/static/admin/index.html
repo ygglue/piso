@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Piso WiFi Admin</title>
   <link rel="stylesheet" href="/admin/vendor/xterm.css">
+  <link rel="stylesheet" href="/admin/ui.css">
   <link rel="stylesheet" href="/admin/admin.css">
 </head>
 <body>
@@ -56,6 +57,9 @@
           <button data-tab="users" data-title="Users & Devices" data-icon="users-three-fill" class="nav-btn">
             <svg class="icon"><use href="/admin/icons.svg?v=3#ph-users-three-fill"></use></svg> Users &amp; Devices
           </button>
+          <button data-tab="user-logs" data-title="User Logs" data-icon="clock-countdown-fill" class="nav-btn">
+            <svg class="icon"><use href="/admin/icons.svg?v=3#ph-clock-countdown-fill"></use></svg> User Logs
+          </button>
           <button data-tab="sales" data-title="Sales Log" data-icon="receipt-fill" class="nav-btn">
             <svg class="icon"><use href="/admin/icons.svg?v=3#ph-receipt-fill"></use></svg> Sales Log
           </button>
@@ -71,6 +75,9 @@
           </button>
           <button data-tab="subvendos" data-title="Sub-Vendos" data-icon="broadcast-fill" class="nav-btn">
             <svg class="icon"><use href="/admin/icons.svg?v=3#ph-broadcast-fill"></use></svg> Sub-Vendos
+          </button>
+          <button data-tab="portal" data-title="Portal Configuration" data-icon="wifi-high-fill" class="nav-btn">
+            <svg class="icon"><use href="/admin/icons.svg?v=3#ph-wifi-high-fill"></use></svg> Portal
           </button>
         </div>
 
@@ -122,6 +129,17 @@
           <div class="card">
             <div class="card-head">
               <div class="card-title">
+                <svg class="icon" style="color:var(--accent)"><use href="/admin/icons.svg?v=3#ph-pulse-fill"></use></svg>
+                System Stats
+              </div>
+              <span id="sys-host-meta" class="muted mono" style="font-size:0.74rem"></span>
+            </div>
+            <div id="sys-charts" class="sys-charts"></div>
+            <div id="sys-meta-grid" class="sys-meta-strip"></div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title">
                 <svg class="icon" style="color:var(--accent)"><use href="/admin/icons.svg?v=3#ph-broadcast-fill"></use></svg>
                 Network &amp; VLAN Topology
               </div>
@@ -141,7 +159,7 @@
             </div>
             <div class="input-icon-wrap" style="min-width:250px">
               <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-magnifying-glass-fill"></use></svg>
-              <input id="user-search" type="search" placeholder="Search name, model, MAC, IP...">
+              <input id="user-search" type="search" placeholder="Search ID, name, model, MAC, IP...">
             </div>
           </div>
           <div class="table-wrap card">
@@ -166,7 +184,8 @@
             <label class="field-label">Amount (₱)<input id="rate-php" type="number" placeholder="5" required min="1"></label>
             <label class="field-label">Minutes<input id="rate-mins" type="number" placeholder="60" required min="1"></label>
             <label class="field-label">Label<input id="rate-label" type="text" placeholder="1 Hour"></label>
-            <label class="field-label">Down (Kbps)<input id="rate-down" type="number" value="15000"></label>
+            <label class="field-label">Up (Kbps)<input id="rate-up" type="number" value="5000" min="0"></label>
+            <label class="field-label">Down (Kbps)<input id="rate-down" type="number" value="15000" min="0"></label>
             <button type="submit" class="btn btn-primary">
               <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-plus-circle-fill"></use></svg> Save Rate
             </button>
@@ -180,26 +199,97 @@
         </section>
 
         <section id="tab-vouchers" class="tab hidden">
-          <div class="row-between">
-            <div id="voucher-filters" class="filter-pills">
-              <button data-vfilter="all" class="filter-pill active" type="button">All</button>
-              <button data-vfilter="unused" class="filter-pill" type="button">Unused</button>
-              <button data-vfilter="redeemed" class="filter-pill" type="button">Redeemed</button>
+          <div id="voucher-files-view">
+            <div class="row-between">
+              <div id="voucher-filters" class="filter-pills">
+                <button data-vfilter="all" class="filter-pill active" type="button">All</button>
+                <button data-vfilter="unused" class="filter-pill" type="button">Has Unused</button>
+                <button data-vfilter="redeemed" class="filter-pill" type="button">Fully Redeemed</button>
+              </div>
+              <div class="form-row">
+                <select id="v-filter-partner" aria-label="Filter by partner">
+                  <option value="">All Partners</option>
+                </select>
+                <button id="btn-manage-partners-v" type="button" class="btn btn-sm">
+                  <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-users-three-fill"></use></svg> Manage Partners
+                </button>
+              </div>
+            </div>
+            <form id="voucher-gen-form" class="card form-row">
+              <label class="field-label">Qty<input id="v-count" type="number" value="5" min="1" max="50" style="width:70px"></label>
+              <label class="field-label">Minutes<input id="v-mins" type="number" value="60" min="1" style="width:80px"></label>
+              <label class="field-label">Price (₱)<input id="v-price" type="number" value="5" min="0" style="width:82px"></label>
+              <label class="field-label">Prefix<input id="v-prefix" type="text" placeholder="None" style="width:95px"></label>
+              <label class="field-label">Length<input id="v-len" type="number" value="6" min="4" max="16" style="width:76px"></label>
+              <label class="field-label">Partner
+                <select id="v-partner">
+                  <option value="">Owner / Direct</option>
+                </select>
+              </label>
+              <div id="v-gen-slot" class="ui-slide-slot" data-state="generate" style="min-width:158px">
+                <div class="ui-slide-track">
+                  <div class="ui-slide-face">
+                    <button id="btn-v-generate" type="submit" class="btn btn-primary">
+                      <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-ticket-fill"></use></svg> Generate
+                    </button>
+                  </div>
+                  <div class="ui-slide-face">
+                    <div id="v-gen-success" class="ui-slide-success" aria-live="polite">
+                      <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-check-circle-fill"></use></svg> Generated
+                    </div>
+                  </div>
+                  <div class="ui-slide-face">
+                    <div id="v-gen-export-seg" class="btn-segmented">
+                      <button id="btn-v-gen-csv" type="button" class="btn-seg-item" tabindex="-1">
+                        <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-download-simple-fill"></use></svg> CSV
+                      </button>
+                      <button id="btn-v-gen-pdf" type="button" class="btn-seg-item" tabindex="-1">
+                        <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-receipt-fill"></use></svg> PDF
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </form>
+            <div class="table-wrap card">
+              <table>
+                <thead><tr><th>File (Date &amp; Time)</th><th>Partner</th><th>Plan / Price</th><th>Vouchers</th><th>Actions</th></tr></thead>
+                <tbody id="voucher-batches-tbody"></tbody>
+              </table>
             </div>
           </div>
-          <form id="voucher-gen-form" class="card form-row">
-            <label class="field-label">Qty<input id="v-count" type="number" value="5" min="1" max="50"></label>
-            <label class="field-label">Minutes<input id="v-mins" type="number" value="60" min="1"></label>
-            <label class="field-label">Prefix<input id="v-prefix" type="text" value="PISO-"></label>
-            <button type="submit" class="btn btn-primary">
-              <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-ticket-fill"></use></svg> Generate
-            </button>
-          </form>
-          <div class="table-wrap card">
-            <table>
-              <thead><tr><th>Code</th><th>Duration</th><th>Status</th><th></th></tr></thead>
-              <tbody id="vouchers-tbody"></tbody>
-            </table>
+
+          <div id="voucher-detail-view" class="hidden">
+            <div class="row-between">
+              <div class="form-row" style="align-items:center">
+                <button id="btn-vbatch-back" type="button" class="btn btn-sm">
+                  <svg class="icon icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13 8H3.5M7.5 4L3.5 8l4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg> Files
+                </button>
+                <div>
+                  <strong id="vbatch-title" class="mono"></strong>
+                  <div id="vbatch-meta" class="muted"></div>
+                </div>
+              </div>
+              <div class="form-row">
+                <div id="vbatch-status-filters" class="filter-pills">
+                  <button data-vdfilter="all" class="filter-pill active" type="button">All</button>
+                  <button data-vdfilter="unused" class="filter-pill" type="button">Unused</button>
+                  <button data-vdfilter="redeemed" class="filter-pill" type="button">Redeemed</button>
+                </div>
+                <button id="btn-vbatch-csv" type="button" class="btn btn-sm">
+                  <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-download-simple-fill"></use></svg> CSV
+                </button>
+                <button id="btn-vbatch-pdf" type="button" class="btn btn-sm btn-primary">
+                  <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-receipt-fill"></use></svg> PDF
+                </button>
+              </div>
+            </div>
+            <div class="table-wrap card">
+              <table>
+                <thead><tr><th>Code</th><th>Duration</th><th>Price</th><th>Status</th><th></th></tr></thead>
+                <tbody id="vouchers-tbody"></tbody>
+              </table>
+            </div>
           </div>
         </section>
 
@@ -220,10 +310,87 @@
           </div>
         </section>
 
-        <section id="tab-sales" class="tab hidden">
+        <section id="tab-user-logs" class="tab hidden">
+          <div class="row-between">
+            <div id="ulog-filters" class="filter-pills">
+              <button data-ulog="all" class="filter-pill active" type="button">All</button>
+              <button data-ulog="login" class="filter-pill" type="button">Login</button>
+              <button data-ulog="coin_add" class="filter-pill" type="button">Coinslot</button>
+              <button data-ulog="voucher_redeem" class="filter-pill" type="button">Voucher</button>
+              <button data-ulog="pause_resume" class="filter-pill" type="button">Pause/Resume</button>
+              <button data-ulog="session_expire" class="filter-pill" type="button">Expired</button>
+              <button data-ulog="admin" class="filter-pill" type="button">Admin</button>
+            </div>
+            <div class="form-row">
+              <span id="ulog-user-chip" class="logs-chip hidden"></span>
+              <select id="ulog-sort" aria-label="Sort user logs">
+                <option value="time">Sort: Latest First</option>
+                <option value="user">Sort: Group by User</option>
+              </select>
+              <select id="ulog-days" aria-label="Date range">
+                <option value="1">Today</option>
+                <option value="7" selected>Last 7 Days</option>
+                <option value="30">Last 30 Days</option>
+                <option value="0">All Time</option>
+              </select>
+              <div class="input-icon-wrap" style="min-width:210px">
+                <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-magnifying-glass-fill"></use></svg>
+                <input id="ulog-search" type="search" placeholder="Search ID, user, MAC, IP, detail...">
+              </div>
+            </div>
+          </div>
           <div class="table-wrap card">
             <table>
-              <thead><tr><th>Time</th><th>User</th><th>Type</th><th>Sub-Vendo</th><th>Amount</th><th>Delta</th><th>Note</th></tr></thead>
+              <thead><tr><th>Time</th><th>User / Device</th><th>Event</th><th>Source / Partner</th><th>IP / MAC</th><th>Details</th></tr></thead>
+              <tbody id="user-logs-tbody"></tbody>
+            </table>
+            <div id="ulog-pagination-bar" class="table-pagination">
+              <span id="ulog-page-info" class="mono"></span>
+              <div class="pagination-controls">
+                <select id="ulog-per-page" aria-label="Rows per page">
+                  <option value="25" selected>25 / page</option>
+                  <option value="50">50 / page</option>
+                  <option value="100">100 / page</option>
+                </select>
+                <div id="ulog-pagination" class="pagination-pill"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="tab-sales" class="tab hidden">
+          <div id="sales-summary" class="sys-meta-strip" style="margin-top:0;margin-bottom:10px"></div>
+          <div class="row-between">
+            <div class="form-row">
+              <div id="sales-view-pills" class="filter-pills">
+                <button data-sview="cards" class="filter-pill active" type="button">Cards</button>
+                <button data-sview="tx" class="filter-pill" type="button">Transactions</button>
+              </div>
+              <div id="sales-kind-pills" class="filter-pills">
+                <button data-skind="" class="filter-pill active" type="button">All</button>
+                <button data-skind="coinslot" class="filter-pill" type="button">Coinslots</button>
+                <button data-skind="partner" class="filter-pill" type="button">Partners</button>
+              </div>
+            </div>
+            <div class="form-row">
+              <span id="sales-filter-chip" class="logs-chip hidden"></span>
+              <select id="sales-days" aria-label="Sales window">
+                <option value="7">Last 7 Days</option>
+                <option value="14" selected>Last 14 Days</option>
+                <option value="30">Last 30 Days</option>
+              </select>
+              <button id="btn-manage-partners-s" type="button" class="btn btn-sm">
+                <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-users-three-fill"></use></svg> Partners
+              </button>
+              <button id="btn-sales-csv" type="button" class="btn btn-sm">
+                <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-download-simple-fill"></use></svg> CSV
+              </button>
+            </div>
+          </div>
+          <div id="sales-cards-grid" class="sales-cards-grid"></div>
+          <div id="sales-tx-wrap" class="table-wrap card hidden">
+            <table>
+              <thead><tr><th>Time</th><th>User</th><th>Channel</th><th>Partner</th><th>Sub-Vendo / Code</th><th>Amount</th><th>Delta</th><th>Note</th></tr></thead>
               <tbody id="sales-tbody"></tbody>
             </table>
           </div>
@@ -272,18 +439,193 @@
           </form>
         </section>
 
+        <section id="tab-portal" class="tab hidden">
+          <div class="portal-studio-grid">
+            <form id="portal-config-form" class="portal-studio-controls">
+              <div class="card form-stack">
+                <div class="section-head">
+                  <h3>Branding &amp; Copy</h3>
+                  <span class="muted">Displayed on the public captive portal</span>
+                </div>
+                <label class="field-label">Portal Title
+                  <input id="pc-title" type="text" placeholder="Piso WiFi" maxlength="80">
+                </label>
+                <label class="field-label">Subtitle / Tagline
+                  <input id="pc-subtitle" type="text" placeholder="Optional tagline under the portal title" maxlength="140">
+                </label>
+                <div class="form-row">
+                  <label class="field-label" style="flex:1">Insert Coin Button Label
+                    <input id="pc-coin-label" type="text" placeholder="Insert Coin" maxlength="40">
+                  </label>
+                  <label class="field-label" style="flex:1">Footer Note
+                    <input id="pc-footer" type="text" placeholder="Optional support or WiFi note" maxlength="200">
+                  </label>
+                </div>
+              </div>
+
+              <div class="card form-stack">
+                <div class="section-head">
+                  <h3>Announcement Banner</h3>
+                  <span class="muted">Shown above the session timer</span>
+                </div>
+                <label class="field-label">Banner Message
+                  <textarea id="pc-announcement" rows="2" placeholder="Optional announcement (leave blank to hide)" maxlength="500"></textarea>
+                </label>
+                <label class="field-label">Banner Tone
+                  <select id="pc-ann-tone">
+                    <option value="info">Info (Accent)</option>
+                    <option value="success">Success (Green)</option>
+                    <option value="warning">Warning (Amber)</option>
+                    <option value="danger">Alert (Red)</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="card form-stack">
+                <div class="section-head">
+                  <h3>Features</h3>
+                  <span class="muted">Control visible actions for connected devices</span>
+                </div>
+                <div class="portal-features-grid">
+                  <label class="toggle-row">
+                    <span>Allow Customers to Pause Time</span>
+                    <input id="pc-allow-pause" type="checkbox" checked>
+                  </label>
+                  <label class="toggle-row">
+                    <span>Show User Info Card</span>
+                    <input id="pc-show-user-info" type="checkbox" checked>
+                  </label>
+                  <label class="toggle-row">
+                    <span>Show Rates Card</span>
+                    <input id="pc-show-rates" type="checkbox" checked>
+                  </label>
+                  <label class="toggle-row">
+                    <span>Show Voucher Input</span>
+                    <input id="pc-show-voucher" type="checkbox" checked>
+                  </label>
+                </div>
+              </div>
+
+              <div class="card form-stack">
+                <div class="section-head">
+                  <h3>Theme &amp; Styling</h3>
+                  <span class="muted">Choose a preset or fine-tune colors</span>
+                </div>
+                <div id="pc-presets" class="filter-pills portal-preset-pills">
+                  <button type="button" class="filter-pill" data-preset="midnight">Midnight Blue</button>
+                  <button type="button" class="filter-pill" data-preset="emerald">Graphite Emerald</button>
+                  <button type="button" class="filter-pill" data-preset="amber">Warm Amber</button>
+                  <button type="button" class="filter-pill" data-preset="light">Clean Light</button>
+                </div>
+
+                <div class="portal-color-grid">
+                  <label class="portal-color-field">
+                    <span>Background</span>
+                    <div class="portal-color-inputs">
+                      <input id="pc-bg-color" type="color" value="#0f172a">
+                      <input id="pc-bg-hex" type="text" value="#0f172a" maxlength="7">
+                    </div>
+                  </label>
+                  <label class="portal-color-field">
+                    <span>Card Surface</span>
+                    <div class="portal-color-inputs">
+                      <input id="pc-surface-color" type="color" value="#1e293b">
+                      <input id="pc-surface-hex" type="text" value="#1e293b" maxlength="7">
+                    </div>
+                  </label>
+                  <label class="portal-color-field">
+                    <span>Border</span>
+                    <div class="portal-color-inputs">
+                      <input id="pc-border-color" type="color" value="#334155">
+                      <input id="pc-border-hex" type="text" value="#334155" maxlength="7">
+                    </div>
+                  </label>
+                  <label class="portal-color-field">
+                    <span>Primary Text</span>
+                    <div class="portal-color-inputs">
+                      <input id="pc-text-color" type="color" value="#f8fafc">
+                      <input id="pc-text-hex" type="text" value="#f8fafc" maxlength="7">
+                    </div>
+                  </label>
+                  <label class="portal-color-field">
+                    <span>Muted Text</span>
+                    <div class="portal-color-inputs">
+                      <input id="pc-muted-color" type="color" value="#94a3b8">
+                      <input id="pc-muted-hex" type="text" value="#94a3b8" maxlength="7">
+                    </div>
+                  </label>
+                  <label class="portal-color-field">
+                    <span>Accent</span>
+                    <div class="portal-color-inputs">
+                      <input id="pc-accent-color" type="color" value="#3b82f6">
+                      <input id="pc-accent-hex" type="text" value="#3b82f6" maxlength="7">
+                    </div>
+                  </label>
+                </div>
+
+                <div class="form-row">
+                  <label class="field-label" style="flex:1">Corner Radius (px)
+                    <input id="pc-radius" type="number" min="0" max="28" step="1" value="14">
+                  </label>
+                  <label class="field-label" style="flex:1">Font Style
+                    <select id="pc-font">
+                      <option value="system">System UI</option>
+                      <option value="modern">Modern Sans</option>
+                      <option value="mono">Monospace</option>
+                      <option value="classic">Classic Serif</option>
+                    </select>
+                  </label>
+                </div>
+
+                <label class="field-label">Custom CSS
+                  <textarea id="pc-custom-css" rows="4" class="mono-input" placeholder="/* Optional custom CSS rules */"></textarea>
+                </label>
+              </div>
+
+              <div class="card portal-studio-actions">
+                <button id="btn-pc-save" type="submit" class="btn btn-primary">
+                  <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-check-circle-fill"></use></svg> Save &amp; Publish
+                </button>
+                <button id="btn-pc-reset" type="button" class="btn btn-secondary">
+                  <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-arrow-counter-clockwise-fill"></use></svg> Reset Defaults
+                </button>
+                <a href="/" target="_blank" rel="noopener" class="btn btn-secondary">
+                  <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-wifi-high-fill"></use></svg> Open Live Portal
+                </a>
+              </div>
+            </form>
+
+            <aside class="portal-studio-preview">
+              <div class="card portal-preview-card">
+                <div class="section-head">
+                  <h3>Live Preview</h3>
+                  <span class="portal-preview-badge">Mobile 375px</span>
+                </div>
+                <div class="portal-phone-bezel">
+                  <div class="portal-phone-notch"></div>
+                  <iframe id="portal-preview-frame" title="Live Portal Preview" src="about:blank"></iframe>
+                </div>
+              </div>
+            </aside>
+          </div>
+        </section>
+
         <section id="tab-settings" class="tab hidden">
           <form id="settings-form" class="card form-stack">
-            <label>Portal Title <input id="set-title" type="text"></label>
-            <label>Announcement Banner <input id="set-announce" type="text" placeholder="Optional banner message"></label>
-            <label>Allow Customers to Pause Time
-              <select id="set-pause"><option value="true">Yes</option><option value="false">No</option></select>
-            </label>
+            <div class="portal-settings-callout">
+              <div>
+                <strong>Portal branding, themes, and announcements</strong>
+                <div class="muted">Customize colors, title, announcement banner, and user pause controls in Portal Configuration.</div>
+              </div>
+              <button id="btn-goto-portal-cfg" type="button" class="btn btn-secondary btn-sm">
+                <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-wifi-high-fill"></use></svg> Configure Portal
+              </button>
+            </div>
             <div class="form-row">
               <label class="field-label" style="flex:1">Default Upload (Kbps)<input id="set-up" type="number"></label>
               <label class="field-label" style="flex:1">Default Download (Kbps)<input id="set-down" type="number"></label>
             </div>
-            <label>New Admin Password <input id="set-pw" type="password" placeholder="Leave blank to keep current"></label>
+            <label class="field-label">New Admin Password <input id="set-pw" type="password" placeholder="Leave blank to keep current"></label>
             <div>
               <button type="submit" class="btn btn-primary">
                 <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-check-circle-fill"></use></svg> Save Settings
@@ -295,60 +637,33 @@
         <section id="tab-system" class="tab hidden">
           <div id="sys-rollback-warn" class="card warn-box hidden"></div>
 
-          <div id="sys-info" class="stats-grid"></div>
+          <div id="sys-info" class="card sys-info-card"></div>
 
-          <div class="card form-stack step-card">
-            <div class="step-head"><span class="step-num">1</span><h3>Backup Configs &amp; Data</h3></div>
-            <p class="muted">Creates a consistent SQLite snapshot (users, vouchers, sales logs, sub-vendos, rates), config.yaml, and custom portal files.</p>
+          <div class="card form-stack">
+            <h3>System Update</h3>
+            <p class="muted">Manual signed updates only. Verifies Ed25519 signature, architecture, SHA-256, and live DB pre-flight self-test, then guides you through backup &amp; apply.</p>
             <div class="form-row">
-              <button id="btn-backup-prepare" type="button" class="btn btn-primary">
-                <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-download-simple-fill"></use></svg> Download Full Backup (.tar.gz)
-              </button>
-              <span id="backup-status" class="muted"></span>
-            </div>
-            <label class="toggle-row">
-              <span>I have saved the backup file on my device</span>
-              <input id="backup-confirmed" type="checkbox" disabled>
-            </label>
-          </div>
-
-          <div class="card form-stack step-card">
-            <div class="step-head"><span class="step-num">2</span><h3>Upload &amp; Verify Update File</h3></div>
-            <p class="muted">Manual updates only. Verifies Ed25519 signature, architecture, SHA-256, and live DB pre-flight self-test before touching anything.</p>
-            <div class="form-row">
-              <input id="update-file" type="file" accept=".tar.gz,.tgz,application/gzip">
-              <button id="btn-update-verify" type="button" class="btn btn-primary">
-                <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-upload-simple-fill"></use></svg> Upload &amp; Verify
+              <button id="btn-start-update" type="button" class="btn btn-primary">
+                <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-upload-simple-fill"></use></svg> Upload Update File
               </button>
             </div>
-            <div id="verify-status" class="muted"></div>
-            <div id="verify-box" class="verify-box hidden"></div>
+            <input id="update-file" type="file" accept=".tar.gz,.tgz,application/gzip" class="hidden">
           </div>
 
-          <div class="card form-stack step-card">
-            <div class="step-head"><span class="step-num">3</span><h3>Apply Verified Update</h3></div>
-            <p class="muted">Unlocked only after backup download confirmation and passing verification checks.</p>
+          <div class="card form-stack">
+            <h3>Backup &amp; Restore</h3>
+            <p class="muted">Download a consistent snapshot (SQLite DB, config.yaml, and custom portal files) or restore from a saved <code>piso-backup-*.tar.gz</code> archive.</p>
             <div class="form-row">
-              <button id="btn-update-apply" type="button" class="btn btn-primary" disabled>
-                <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-shield-check-fill"></use></svg> Apply Update Now
+              <button id="btn-standalone-backup" type="button" class="btn btn-ghost">
+                <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-download-simple-fill"></use></svg> Download Backup (.tar.gz)
               </button>
-              <span id="apply-status" class="muted"></span>
+              <button id="btn-standalone-restore" type="button" class="btn btn-danger">
+                <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-arrow-counter-clockwise-fill"></use></svg> Restore Backup
+              </button>
+              <span id="backup-restore-status" class="muted"></span>
             </div>
+            <input id="restore-file" type="file" accept=".tar.gz,.tgz,application/gzip" class="hidden">
           </div>
-
-          <details class="card">
-            <summary style="cursor:pointer;font-weight:700;display:flex;align-items:center;gap:7px">
-              <svg class="icon icon-sm"><use href="/admin/icons.svg?v=3#ph-arrow-counter-clockwise-fill"></use></svg> Restore from Backup
-            </summary>
-            <div class="form-stack" style="margin-top:10px">
-              <p class="muted">Upload a saved <code>piso-backup-*.tar.gz</code> file. SQLite integrity is verified before replacing data.</p>
-              <div class="form-row">
-                <input id="restore-file" type="file" accept=".tar.gz,.tgz,application/gzip">
-                <button id="btn-backup-restore" type="button" class="btn btn-danger">Restore Backup</button>
-              </div>
-              <span id="restore-status" class="muted"></span>
-            </div>
-          </details>
         </section>
 
         <section id="tab-terminal" class="tab hidden">
@@ -383,6 +698,8 @@
 
   <script src="/admin/vendor/xterm.js"></script>
   <script src="/admin/vendor/addon-fit.js"></script>
+  <script src="/admin/ui.js"></script>
+  <script src="/admin/voucher-export.js"></script>
   <script src="/admin/admin.js"></script>
 </body>
 </html>
