@@ -19,13 +19,17 @@ jobs:
         working-directory: server
         run: go test -v ./...
 
-      - name: Install live-build dependencies
+      - name: Cross-compile pisod for linux/amd64
+        working-directory: server
         run: |
-          sudo apt-get update
-          sudo apt-get install -y live-build debootstrap xorriso squashfs-tools syslinux-utils isolinux grub-efi-amd64-bin grub-pc-bin
+          mkdir -p ../bin
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o ../bin/pisod-linux-amd64 ./cmd/pisod
+
+      - name: Build Debian Bookworm live-build image
+        run: docker build -t piso-iso-builder -f installer/Dockerfile .
 
       - name: Build bootable USB ISO
-        run: sudo ./installer/build-iso.sh
+        run: docker run --rm --privileged -e SKIP_GO_BUILD=1 -v "${{ github.workspace }}:/src" piso-iso-builder ./installer/build-iso.sh
 
       - name: Upload ISO artifact
         uses: actions/upload-artifact@v4
